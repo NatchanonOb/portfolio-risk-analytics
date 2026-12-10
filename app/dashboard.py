@@ -189,7 +189,7 @@ def main() -> None:
         fig_perf.update_layout(height=480, margin=dict(l=20, r=20, t=40, b=20), showlegend=False)
         fig_perf.update_yaxes(ticksuffix="%", row=1, col=1)
         fig_perf.update_yaxes(ticksuffix="%", row=2, col=1)
-        st.plotly_chart(fig_perf, use_container_width=True)
+        st.plotly_chart(fig_perf, width="stretch")
 
         col_l, col_r = st.columns(2)
         with col_l:
@@ -211,7 +211,7 @@ def main() -> None:
                 color_continuous_scale="Blues",
             )
             fig_sec.update_layout(height=380, coloraxis_showscale=False, margin=dict(l=10, r=20, t=10, b=10))
-            st.plotly_chart(fig_sec, use_container_width=True)
+            st.plotly_chart(fig_sec, width="stretch")
 
         with col_r:
             st.subheader("Market & Asset Allocation")
@@ -227,7 +227,7 @@ def main() -> None:
             )
             fig_mkt.update_traces(textinfo="label+percent")
             fig_mkt.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig_mkt, use_container_width=True)
+            st.plotly_chart(fig_mkt, width="stretch")
 
     # =========================================================================
     # TAB 2: Risk & Correlation
@@ -249,7 +249,7 @@ def main() -> None:
         )
         fig_vol.update_layout(height=340, margin=dict(l=20, r=20, t=20, b=20))
         fig_vol.update_yaxes(ticksuffix="%")
-        st.plotly_chart(fig_vol, use_container_width=True)
+        st.plotly_chart(fig_vol, width="stretch")
 
         st.subheader("Cross-Market Return Correlation Matrix (Daily THB Total Returns)")
         aligned_tr = aligned.copy()
@@ -266,7 +266,7 @@ def main() -> None:
             aspect="auto",
         )
         fig_corr.update_layout(height=540, margin=dict(l=20, r=20, t=20, b=20))
-        st.plotly_chart(fig_corr, use_container_width=True)
+        st.plotly_chart(fig_corr, width="stretch")
 
     # =========================================================================
     # TAB 3: FX Attribution (1Y)
@@ -292,7 +292,7 @@ def main() -> None:
                 yaxis_ticksuffix="%",
                 margin=dict(l=20, r=20, t=20, b=20),
             )
-            st.plotly_chart(fig_fx, use_container_width=True)
+            st.plotly_chart(fig_fx, width="stretch")
 
         st.subheader("USD/THB Exchange Rate History (3Y)")
         fig_rate = px.line(
@@ -302,13 +302,13 @@ def main() -> None:
             labels={"trade_date": "Date", "usd_thb": "USD/THB"},
         )
         fig_rate.update_layout(height=280, margin=dict(l=20, r=20, t=20, b=20))
-        st.plotly_chart(fig_rate, use_container_width=True)
+        st.plotly_chart(fig_rate, width="stretch")
 
         st.subheader("1-Year Return Attribution Table")
         fx_display = fx_df.copy()
         if privacy_mode:
             fx_display = fx_display.drop(columns=["current_value_thb"], errors="ignore")
-        st.dataframe(fx_display, use_container_width=True, hide_index=True)
+        st.dataframe(fx_display, width="stretch", hide_index=True)
 
     # =========================================================================
     # TAB 4: Dividend Quality & Audit
@@ -355,16 +355,16 @@ def main() -> None:
                 yaxis_ticksuffix="%",
                 margin=dict(l=20, r=20, t=20, b=20),
             )
-            st.plotly_chart(fig_div, use_container_width=True)
+            st.plotly_chart(fig_div, width="stretch")
 
         st.subheader("Dividend Anomaly Audit Table")
-        st.dataframe(div_audit, use_container_width=True, hide_index=True)
+        st.dataframe(div_audit, width="stretch", hide_index=True)
 
         st.subheader("Dividend Trap Screener")
         screen_display = div_screen.copy()
         if privacy_mode:
             screen_display = screen_display.drop(columns=["est_annual_div_thb"], errors="ignore")
-        st.dataframe(screen_display, use_container_width=True, hide_index=True)
+        st.dataframe(screen_display, width="stretch", hide_index=True)
 
     # =========================================================================
     # TAB 5: Quant Advisor
@@ -419,7 +419,7 @@ def main() -> None:
             )
             fig_w.add_hline(y=meta["eff_asset_cap"] * 100.0, line_dash="dash", line_color="#d62728")
             fig_w.update_layout(barmode="group", height=380, yaxis_ticksuffix="%", margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig_w, use_container_width=True)
+            st.plotly_chart(fig_w, width="stretch")
 
         with col_s:
             st.markdown("**Post-Blend Sector Cap Check (%)**")
@@ -437,7 +437,7 @@ def main() -> None:
             )
             fig_sc.add_hline(y=meta["eff_sector_cap"] * 100.0, line_dash="dash", line_color="#d62728")
             fig_sc.update_layout(barmode="group", height=380, yaxis_ticksuffix="%", margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig_sc, use_container_width=True)
+            st.plotly_chart(fig_sc, width="stretch")
 
         st.markdown("**Actionable Rebalancing Plan (Quant Weights + RSI-14 Timing)**")
         disp = advice_df[
@@ -462,7 +462,7 @@ def main() -> None:
         else:
             disp["trade_value_thb"] = disp["trade_value_thb"].round(0)
 
-        st.dataframe(disp, use_container_width=True, hide_index=True)
+        st.dataframe(disp, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":
