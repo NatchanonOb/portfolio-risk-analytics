@@ -1,0 +1,15 @@
+ticker,company_name,sector,asset_type
+MSFT,Microsoft,Technology,Stock
+NVDA,NVIDIA,Semiconductors,Stock
+VOO,Vanguard S&P 500 ETF,Broad Market ETF,ETF
+AVGO,Broadcom,Semiconductors,Stock
+LLY,Eli Lilly,Healthcare,Stock
+AAPL,Apple,Technology,Stock
+AMZN,Amazon,Consumer Discretionary,Stock
+ADVANC.BK,Advanced Info Service,Telecom,Stock
+KBANK.BK,Kasikornbank,Banking,Stock
+KCE.BK,KCE Electronics,Electronics,Stock
+KTB.BK,Krung Thai Bank,Banking,Stock
+PTTEP.BK,PTT Exploration & Production,Energy,Stock
+SCB.BK,SCB X,Banking,Stock
+WHA.BK,WHA Corporation,Industrial Estate,Stock
