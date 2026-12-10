@@ -32,18 +32,43 @@ SCOPE_OPTIONS = {
 }
 
 
+def run_data_pipeline() -> tuple[bool, str]:
+    """Execute ETL ingestion and SQL analytics rebuild."""
+    for script_name in ("ingest_prices.py", "build_analytics.py"):
+        proc = subprocess.run(
+            [sys.executable, str(SRC_DIR / script_name)],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"{script_name} failed").strip()
+            return False, f"{script_name} failed:\n{err}"
+    return True, "Market data, ledger positions, and analytical views refreshed."
+
+
 def ensure_database() -> None:
     """Bootstrap DuckDB automatically on fresh clones or cloud deployments."""
     if DB_PATH.exists():
         return
     with st.spinner("Initializing market database (first-time setup)..."):
-        subprocess.run([sys.executable, str(SRC_DIR / "ingest_prices.py")], check=True, cwd=str(ROOT_DIR))
-        subprocess.run([sys.executable, str(SRC_DIR / "build_analytics.py")], check=True, cwd=str(ROOT_DIR))
+        ok, msg = run_data_pipeline()
+        if not ok:
+            st.error(msg)
+            st.stop()
+
+
+def _table_exists(con: "duckdb.DuckDBPyConnection", table_name: str) -> bool:
+    res = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+        [table_name],
+    ).fetchone()
+    return bool(res and res[0] > 0)
 
 
 @st.cache_data(ttl=300)
 def load_scoped_views(db_path_str: str, scope: str) -> dict[str, pd.DataFrame]:
-    """Load precomputed multi-scope analytical SQL views from DuckDB."""
+    """Load precomputed multi-scope analytical SQL views and ledger tables from DuckDB."""
     con = duckdb.connect(db_path_str, read_only=True)
     daily = con.execute(
         "SELECT * FROM v_daily_portfolio_scoped WHERE scope = ? ORDER BY trade_date",
@@ -61,6 +86,16 @@ def load_scoped_views(db_path_str: str, scope: str) -> dict[str, pd.DataFrame]:
             "SELECT trade_date, ticker, market, currency, adj_close, fx_rate_to_thb, usd_thb "
             "FROM v_aligned_prices ORDER BY trade_date, ticker"
         ).df()
+        tx_df = (
+            con.execute("SELECT * FROM transactions ORDER BY trade_date DESC, ticker").df()
+            if _table_exists(con, "transactions")
+            else pd.DataFrame()
+        )
+        realized_df = (
+            con.execute("SELECT * FROM realized_pnl ORDER BY trade_date DESC, ticker").df()
+            if _table_exists(con, "realized_pnl")
+            else pd.DataFrame()
+        )
     else:
         fx = con.execute("SELECT * FROM v_fx_decomposition_1y WHERE market = ?", [scope]).df()
         div_screen = con.execute("SELECT * FROM v_dividend_trap_screener WHERE market = ?", [scope]).df()
@@ -70,6 +105,22 @@ def load_scoped_views(db_path_str: str, scope: str) -> dict[str, pd.DataFrame]:
             "FROM v_aligned_prices WHERE market = ? ORDER BY trade_date, ticker",
             [scope],
         ).df()
+        tx_df = (
+            con.execute(
+                "SELECT * FROM transactions WHERE market = ? ORDER BY trade_date DESC, ticker",
+                [scope],
+            ).df()
+            if _table_exists(con, "transactions")
+            else pd.DataFrame()
+        )
+        realized_df = (
+            con.execute(
+                "SELECT * FROM realized_pnl WHERE market = ? ORDER BY trade_date DESC, ticker",
+                [scope],
+            ).df()
+            if _table_exists(con, "realized_pnl")
+            else pd.DataFrame()
+        )
     con.close()
     return {
         "daily": daily,
@@ -78,6 +129,8 @@ def load_scoped_views(db_path_str: str, scope: str) -> dict[str, pd.DataFrame]:
         "div_screen": div_screen,
         "div_audit": div_audit,
         "aligned": aligned,
+        "transactions": tx_df,
+        "realized_pnl": realized_df,
     }
 
 
@@ -146,6 +199,130 @@ def compute_kpis(daily: pd.DataFrame, currency: str, rf_rate: float) -> dict[str
     }
 
 
+def build_holdings_view(
+    positions: pd.DataFrame,
+    realized_df: pd.DataFrame,
+    currency: str,
+    latest_fx: float,
+    privacy: bool,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Build broker-style (Dime! / Streaming) current holdings table and P&L summary."""
+    df = positions.copy()
+    if currency == "USD":
+        df["cost_display"] = np.where(
+            df["currency"] == "USD",
+            df["cost_native"],
+            df["cost_native"] / df["usd_thb"],
+        )
+        df["value_display"] = df["value_usd"]
+    else:
+        df["cost_display"] = df["cost_native"] * df["fx_rate_to_thb"]
+        df["value_display"] = df["value_thb"]
+
+    df["unrealized_pnl_display"] = df["value_display"] - df["cost_display"]
+    df["unrealized_pnl_pct_100"] = df["unrealized_pnl_pct"] * 100.0
+    df["weight_100"] = df["weight_pct"] * 100.0
+
+    total_cost = float(df["cost_display"].sum())
+    total_value = float(df["value_display"].sum())
+    total_unrealized = total_value - total_cost
+    total_unrealized_pct = (total_unrealized / total_cost * 100.0) if total_cost > 0 else 0.0
+
+    # Convert realized P&L events to reporting currency using latest FX
+    total_realized = 0.0
+    if not realized_df.empty:
+        r_tmp = realized_df.copy()
+        if currency == "USD":
+            r_tmp["pnl_disp"] = np.where(
+                r_tmp["currency"] == "USD",
+                r_tmp["realized_pnl"],
+                r_tmp["realized_pnl"] / max(latest_fx, 1e-6),
+            )
+        else:
+            r_tmp["pnl_disp"] = np.where(
+                r_tmp["currency"] == "USD",
+                r_tmp["realized_pnl"] * latest_fx,
+                r_tmp["realized_pnl"],
+            )
+        total_realized = float(r_tmp["pnl_disp"].sum())
+
+    summary = {
+        "total_cost": total_cost,
+        "total_value": total_value,
+        "total_unrealized": total_unrealized,
+        "total_unrealized_pct": total_unrealized_pct,
+        "total_realized": total_realized,
+    }
+
+    dec = 2 if currency == "USD" else 0
+    ccy_tag = f"({currency})"
+
+    if privacy:
+        out = pd.DataFrame(
+            {
+                "Ticker": df["ticker"],
+                "Company": df["company_name"],
+                "Market": df["market"],
+                "Sector": df["sector"],
+                "CCY": df["currency"],
+                "Avg Cost": df["avg_cost"].round(2),
+                "Market Price": df["latest_price"].round(2),
+                "Unrealized P&L (%)": df["unrealized_pnl_pct_100"].round(2),
+                "Weight (%)": df["weight_100"].round(2),
+            }
+        )
+    else:
+        out = pd.DataFrame(
+            {
+                "Ticker": df["ticker"],
+                "Company": df["company_name"],
+                "Market": df["market"],
+                "Sector": df["sector"],
+                "Shares": df["shares"].round(4),
+                "CCY": df["currency"],
+                "Avg Cost": df["avg_cost"].round(2),
+                "Market Price": df["latest_price"].round(2),
+                f"Cost {ccy_tag}": df["cost_display"].round(dec),
+                f"Market Value {ccy_tag}": df["value_display"].round(dec),
+                f"Unrealized P&L {ccy_tag}": df["unrealized_pnl_display"].round(dec),
+                "Unrealized P&L (%)": df["unrealized_pnl_pct_100"].round(2),
+                "Weight (%)": df["weight_100"].round(2),
+            }
+        )
+
+    return out, summary
+
+
+def style_holdings_table(df: pd.DataFrame, currency: str) -> "pd.io.formats.style.Styler":
+    """Apply broker-style green/red coloring and number formatting to holdings."""
+    pnl_cols = [c for c in df.columns if "Unrealized P&L" in c]
+
+    def _color_pnl(val: object) -> str:
+        if isinstance(val, (int, float, np.number)) and not pd.isna(val):
+            if val > 0:
+                return "color: #16a34a; font-weight: 600;"
+            if val < 0:
+                return "color: #dc2626; font-weight: 600;"
+        return ""
+
+    dec = 2 if currency == "USD" else 0
+    ccy_tag = f"({currency})"
+    fmt_map: dict[str, str] = {
+        "Shares": "{:,.4f}",
+        "Avg Cost": "{:,.2f}",
+        "Market Price": "{:,.2f}",
+        f"Cost {ccy_tag}": f"{{:,.{dec}f}}",
+        f"Market Value {ccy_tag}": f"{{:,.{dec}f}}",
+        f"Unrealized P&L {ccy_tag}": f"{{:+,.{dec}f}}",
+        "Unrealized P&L (%)": "{:+.2f}%",
+        "Weight (%)": "{:.2f}%",
+    }
+    active_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
+    styler = df.style
+    style_fn = styler.map if hasattr(styler, "map") else styler.applymap
+    return style_fn(_color_pnl, subset=pnl_cols).format(active_fmt)
+
+
 def main() -> None:
     ensure_database()
 
@@ -168,6 +345,21 @@ def main() -> None:
     privacy_mode = st.sidebar.toggle("Privacy Mode (Mask Monetary Values)", value=False)
 
     st.sidebar.divider()
+    st.sidebar.subheader("Data Pipeline")
+    if st.sidebar.button("🔄 Refresh Market Data", width="stretch"):
+        with st.spinner("Syncing transaction ledger, fetching latest Yahoo Finance data, and rebuilding DuckDB views..."):
+            ok, msg = run_data_pipeline()
+        if ok:
+            st.cache_data.clear()
+            st.session_state["refresh_notice"] = msg
+            st.rerun()
+        else:
+            st.sidebar.error(msg)
+
+    if "refresh_notice" in st.session_state:
+        st.sidebar.success(st.session_state.pop("refresh_notice"))
+
+    st.sidebar.divider()
     st.sidebar.subheader("Quant Advisor Parameters")
     default_rf = 4.0 if currency == "USD" else 2.5
     rf_rate = st.sidebar.slider("Risk-Free Rate (%)", min_value=0.0, max_value=6.0, value=default_rf, step=0.25) / 100.0
@@ -182,6 +374,8 @@ def main() -> None:
     div_screen = data["div_screen"]
     div_audit = data["div_audit"]
     aligned = data["aligned"]
+    tx_df = data["transactions"]
+    realized_df = data["realized_pnl"]
 
     if daily.empty or positions.empty:
         st.warning(f"No holdings found for scope '{scope}'.")
@@ -213,7 +407,7 @@ def main() -> None:
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
-            "1. Overview & Allocation",
+            "1. Overview & Holdings",
             "2. Risk & Correlation",
             "3. FX Attribution (1Y)",
             "4. Dividend Quality & Audit",
@@ -222,7 +416,7 @@ def main() -> None:
     )
 
     # =========================================================================
-    # TAB 1: Overview & Allocation
+    # TAB 1: Overview, Current Holdings & Transaction Ledger
     # =========================================================================
     with tab1:
         st.subheader(f"3-Year Cumulative Total Return & Drawdown ({currency})")
@@ -311,6 +505,57 @@ def main() -> None:
             fig_mkt.update_traces(textinfo="label+percent")
             fig_mkt.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10))
             st.plotly_chart(fig_mkt, width="stretch")
+
+        st.divider()
+        st.subheader(f"Current Holdings & P&L ({SCOPE_OPTIONS[scope]})")
+        holdings_df, pnl_summary = build_holdings_view(
+            positions=positions,
+            realized_df=realized_df,
+            currency=currency,
+            latest_fx=float(kpis["latest_fx"]),
+            privacy=privacy_mode,
+        )
+
+        h1, h2, h3, h4 = st.columns(4)
+        h1.metric("Total Cost Basis", fmt_money(pnl_summary["total_cost"], currency, privacy_mode))
+        h2.metric("Total Market Value", fmt_money(pnl_summary["total_value"], currency, privacy_mode))
+        h3.metric(
+            "Unrealized P&L",
+            fmt_money(pnl_summary["total_unrealized"], currency, privacy_mode, signed=True),
+            delta=f"{pnl_summary['total_unrealized_pct']:+.2f}%",
+        )
+        h4.metric(
+            "Realized P&L (Ledger)",
+            fmt_money(pnl_summary["total_realized"], currency, privacy_mode, signed=True),
+            delta=f"{len(realized_df)} sell event(s)",
+            delta_color="off",
+        )
+
+        st.dataframe(style_holdings_table(holdings_df, currency), width="stretch", hide_index=True)
+
+        with st.expander(
+            f"Transaction Ledger & Realized P&L History ({len(tx_df)} trade(s) logged)",
+            expanded=False,
+        ):
+            if tx_df.empty and realized_df.empty:
+                st.caption(
+                    "No incremental trades logged yet. Add new BUY/SELL rows to `data/my_transactions.csv` "
+                    "and click **Refresh Market Data** in the sidebar to recompute holdings automatically."
+                )
+            else:
+                if not realized_df.empty:
+                    st.markdown("**Realized P&L Events**")
+                    r_disp = realized_df.copy()
+                    if privacy_mode:
+                        r_disp = r_disp.drop(columns=["shares_sold", "realized_pnl"], errors="ignore")
+                    st.dataframe(r_disp, width="stretch", hide_index=True)
+
+                if not tx_df.empty:
+                    st.markdown("**Recorded Transactions**")
+                    t_disp = tx_df.copy()
+                    if privacy_mode:
+                        t_disp = t_disp.drop(columns=["shares", "fee"], errors="ignore")
+                    st.dataframe(t_disp, width="stretch", hide_index=True)
 
     # =========================================================================
     # TAB 2: Risk & Correlation
@@ -419,7 +664,7 @@ def main() -> None:
             merged_div["shares"] * merged_div["est_regular_div_ttm"] * merged_div["fx_rate_to_thb"]
         )
 
-        div_divisor = kpis["latest_fx"] if currency == "USD" else 1.0
+        div_divisor = float(kpis["latest_fx"]) if currency == "USD" else 1.0
         tot_div_disp = float(merged_div["est_total_div_thb"].sum()) / div_divisor
         reg_div_disp = float(merged_div["est_regular_div_thb"].sum()) / div_divisor
         spec_div_disp = max(0.0, tot_div_disp - reg_div_disp)
