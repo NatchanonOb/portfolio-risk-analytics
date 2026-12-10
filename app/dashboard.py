@@ -25,6 +25,12 @@ st.set_page_config(
     layout="wide",
 )
 
+SCOPE_OPTIONS = {
+    "ALL": "ALL (Combined TH + US)",
+    "TH": "TH (Thai Market Only)",
+    "US": "US (US Market Only)",
+}
+
 
 def ensure_database() -> None:
     """Bootstrap DuckDB automatically on fresh clones or cloud deployments."""
@@ -36,26 +42,50 @@ def ensure_database() -> None:
 
 
 @st.cache_data(ttl=300)
-def load_core_views(db_path_str: str) -> dict[str, pd.DataFrame]:
-    """Load precomputed analytical SQL views from DuckDB."""
+def load_scoped_views(db_path_str: str, scope: str) -> dict[str, pd.DataFrame]:
+    """Load precomputed multi-scope analytical SQL views from DuckDB."""
     con = duckdb.connect(db_path_str, read_only=True)
-    data = {
-        "daily": con.execute("SELECT * FROM v_daily_portfolio ORDER BY trade_date").df(),
-        "positions": con.execute("SELECT * FROM v_position_summary ORDER BY value_thb DESC").df(),
-        "fx": con.execute("SELECT * FROM v_fx_decomposition_1y").df(),
-        "div_screen": con.execute("SELECT * FROM v_dividend_trap_screener").df(),
-        "div_audit": con.execute("SELECT * FROM v_dividend_audit").df(),
-        "aligned": con.execute(
-            "SELECT trade_date, ticker, adj_close, fx_rate_to_thb FROM v_aligned_prices ORDER BY trade_date, ticker"
-        ).df(),
-    }
+    daily = con.execute(
+        "SELECT * FROM v_daily_portfolio_scoped WHERE scope = ? ORDER BY trade_date",
+        [scope],
+    ).df()
+    positions = con.execute(
+        "SELECT * FROM v_position_summary_scoped WHERE scope = ? ORDER BY value_thb DESC",
+        [scope],
+    ).df()
+    if scope == "ALL":
+        fx = con.execute("SELECT * FROM v_fx_decomposition_1y").df()
+        div_screen = con.execute("SELECT * FROM v_dividend_trap_screener").df()
+        div_audit = con.execute("SELECT * FROM v_dividend_audit").df()
+        aligned = con.execute(
+            "SELECT trade_date, ticker, market, currency, adj_close, fx_rate_to_thb, usd_thb "
+            "FROM v_aligned_prices ORDER BY trade_date, ticker"
+        ).df()
+    else:
+        fx = con.execute("SELECT * FROM v_fx_decomposition_1y WHERE market = ?", [scope]).df()
+        div_screen = con.execute("SELECT * FROM v_dividend_trap_screener WHERE market = ?", [scope]).df()
+        div_audit = con.execute("SELECT * FROM v_dividend_audit WHERE market = ?", [scope]).df()
+        aligned = con.execute(
+            "SELECT trade_date, ticker, market, currency, adj_close, fx_rate_to_thb, usd_thb "
+            "FROM v_aligned_prices WHERE market = ? ORDER BY trade_date, ticker",
+            [scope],
+        ).df()
     con.close()
-    return data
+    return {
+        "daily": daily,
+        "positions": positions,
+        "fx": fx,
+        "div_screen": div_screen,
+        "div_audit": div_audit,
+        "aligned": aligned,
+    }
 
 
 @st.cache_data(ttl=300)
 def load_advisor(
     db_path_str: str,
+    scope: str,
+    currency: str,
     rf_rate: float,
     max_asset_cap: float,
     max_sector_cap: float,
@@ -63,6 +93,8 @@ def load_advisor(
 ) -> tuple[pd.DataFrame, dict]:
     return generate_portfolio_advice(
         db_path=db_path_str,
+        scope=scope,
+        display_currency=currency,
         rf_rate=rf_rate,
         max_asset_weight=max_asset_cap,
         max_sector_weight=max_sector_cap,
@@ -70,23 +102,37 @@ def load_advisor(
     )
 
 
-def fmt_thb(val: float, privacy: bool, decimals: int = 0, signed: bool = False) -> str:
+def fmt_money(val: float, currency: str, privacy: bool, decimals: int | None = None, signed: bool = False) -> str:
     if privacy:
-        return "•••••• THB"
+        return f"•••••• {currency}"
+    dec = (2 if currency == "USD" else 0) if decimals is None else decimals
     sign = "+" if signed else ""
-    return f"{val:{sign},.{decimals}f} THB"
+    if currency == "USD":
+        return f"${val:{sign},.{dec}f}"
+    return f"{val:{sign},.{dec}f} THB"
 
 
-def compute_kpis(daily: pd.DataFrame, rf_rate: float) -> dict[str, float | str]:
+def compute_kpis(daily: pd.DataFrame, currency: str, rf_rate: float) -> dict[str, float | str]:
+    suffix = "usd" if currency == "USD" else "thb"
+    val_col = f"portfolio_value_{suffix}"
+    ret_col = f"daily_return_{suffix}"
+    cum_col = f"cum_return_{suffix}"
+    dd_col = f"drawdown_{suffix}"
+
     n_days = len(daily)
-    total_return = float(daily["cum_return"].iloc[-1])
+    total_return = float(daily[cum_col].iloc[-1])
     cagr = (1.0 + total_return) ** (252.0 / max(n_days - 1, 1)) - 1.0
-    ann_vol = float(daily["daily_return"].dropna().std(ddof=1) * np.sqrt(252))
+    ann_vol = float(daily[ret_col].dropna().std(ddof=1) * np.sqrt(252))
     sharpe = (cagr - rf_rate) / ann_vol if ann_vol > 0 else np.nan
-    max_dd = float(daily["drawdown"].min())
-    max_dd_date = str(pd.to_datetime(daily.loc[daily["drawdown"].idxmin(), "trade_date"]).date())
+    max_dd = float(daily[dd_col].min())
+    max_dd_date = str(pd.to_datetime(daily.loc[daily[dd_col].idxmin(), "trade_date"]).date())
     latest_date = str(pd.to_datetime(daily["trade_date"].iloc[-1]).date())
-    total_val = float(daily["portfolio_value_thb"].iloc[-1])
+    total_val = float(daily[val_col].iloc[-1])
+    latest_fx = (
+        float(daily["usd_thb"].dropna().iloc[-1])
+        if "usd_thb" in daily.columns and not daily["usd_thb"].dropna().empty
+        else 1.0
+    )
     return {
         "latest_date": latest_date,
         "total_val": total_val,
@@ -96,24 +142,40 @@ def compute_kpis(daily: pd.DataFrame, rf_rate: float) -> dict[str, float | str]:
         "sharpe": sharpe,
         "max_dd": max_dd,
         "max_dd_date": max_dd_date,
+        "latest_fx": latest_fx,
     }
 
 
 def main() -> None:
     ensure_database()
 
-    # Sidebar controls
+    # Sidebar: Scope & Display Controls
     st.sidebar.title("Portfolio Controls")
-    privacy_mode = st.sidebar.toggle("Privacy Mode (Mask THB Values)", value=False)
+    scope = st.sidebar.selectbox(
+        "Market Scope",
+        options=["ALL", "TH", "US"],
+        format_func=lambda k: SCOPE_OPTIONS[k],
+        index=0,
+    )
+    default_ccy_idx = 1 if scope == "US" else 0
+    currency = st.sidebar.radio(
+        "Display Currency",
+        options=["THB", "USD"],
+        index=default_ccy_idx,
+        horizontal=True,
+        help="Switch all valuations, return curves, dividends, and rebalancing trades between THB and USD.",
+    )
+    privacy_mode = st.sidebar.toggle("Privacy Mode (Mask Monetary Values)", value=False)
 
     st.sidebar.divider()
     st.sidebar.subheader("Quant Advisor Parameters")
-    rf_rate = st.sidebar.slider("Risk-Free Rate (%)", min_value=0.0, max_value=6.0, value=2.5, step=0.25) / 100.0
-    max_asset_cap = st.sidebar.slider("Max Single-Asset Cap (%)", min_value=10, max_value=40, value=20, step=5) / 100.0
-    max_sector_cap = st.sidebar.slider("Max Sector Cap (%)", min_value=15, max_value=50, value=25, step=5) / 100.0
+    default_rf = 4.0 if currency == "USD" else 2.5
+    rf_rate = st.sidebar.slider("Risk-Free Rate (%)", min_value=0.0, max_value=6.0, value=default_rf, step=0.25) / 100.0
+    max_asset_cap = st.sidebar.slider("Max Single-Asset Cap (%)", min_value=10, max_value=50, value=20, step=5) / 100.0
+    max_sector_cap = st.sidebar.slider("Max Sector Cap (%)", min_value=15, max_value=65, value=25, step=5) / 100.0
     rebalance_band = st.sidebar.slider("Rebalance Tolerance Band (%)", min_value=1, max_value=5, value=2, step=1) / 100.0
 
-    data = load_core_views(str(DB_PATH))
+    data = load_scoped_views(str(DB_PATH), scope)
     daily = data["daily"]
     positions = data["positions"]
     fx_df = data["fx"]
@@ -121,22 +183,32 @@ def main() -> None:
     div_audit = data["div_audit"]
     aligned = data["aligned"]
 
-    kpis = compute_kpis(daily, rf_rate=rf_rate)
+    if daily.empty or positions.empty:
+        st.warning(f"No holdings found for scope '{scope}'.")
+        return
+
+    suffix = "usd" if currency == "USD" else "thb"
+    cum_col = f"cum_return_{suffix}"
+    dd_col = f"drawdown_{suffix}"
+    vol_col = f"rolling_vol_30d_{suffix}"
+
+    kpis = compute_kpis(daily, currency=currency, rf_rate=rf_rate)
 
     # Header
     st.title("Cross-Market Portfolio Risk & Quant Analytics")
     st.caption(
-        f"Base Currency: THB | Latest Market Close: {kpis['latest_date']} | "
-        f"Holdings: {len(positions)} Assets (US & TH)"
+        f"Scope: {SCOPE_OPTIONS[scope]} | Reporting Currency: {currency} | "
+        f"Latest Close: {kpis['latest_date']} | USD/THB: {kpis['latest_fx']:.2f} | "
+        f"Holdings: {len(positions)} Assets"
     )
 
     # Top KPI strip
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Portfolio Value", fmt_thb(kpis["total_val"], privacy_mode))
-    c2.metric("3Y Total Return", f"{kpis['total_return'] * 100:+.2f}%")
+    c1.metric("Portfolio Value", fmt_money(kpis["total_val"], currency, privacy_mode))
+    c2.metric(f"3Y Total Return ({currency})", f"{kpis['total_return'] * 100:+.2f}%")
     c3.metric("Annualized CAGR", f"{kpis['cagr'] * 100:+.2f}%")
     c4.metric("Annualized Volatility", f"{kpis['ann_vol'] * 100:.2f}%")
-    c5.metric(f"Sharpe ({rf_rate * 100:.1f}%)", f"{kpis['sharpe']:.2f}")
+    c5.metric(f"Sharpe ({rf_rate * 100:.2f}%)", f"{kpis['sharpe']:.2f}")
     c6.metric("Max Drawdown", f"{kpis['max_dd'] * 100:.2f}%", delta=kpis["max_dd_date"], delta_color="off")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
@@ -153,19 +225,19 @@ def main() -> None:
     # TAB 1: Overview & Allocation
     # =========================================================================
     with tab1:
-        st.subheader("3-Year Cumulative Total Return & Drawdown (THB)")
+        st.subheader(f"3-Year Cumulative Total Return & Drawdown ({currency})")
         fig_perf = make_subplots(
             rows=2,
             cols=1,
             shared_xaxes=True,
             vertical_spacing=0.06,
             row_heights=[0.68, 0.32],
-            subplot_titles=("Cumulative Total Return (%)", "Drawdown from Peak (%)"),
+            subplot_titles=(f"Cumulative Total Return ({currency} %)", "Drawdown from Peak (%)"),
         )
         fig_perf.add_trace(
             go.Scatter(
                 x=daily["trade_date"],
-                y=daily["cum_return"] * 100.0,
+                y=daily[cum_col] * 100.0,
                 name="Cumulative Return (%)",
                 line=dict(color="#1f77b4", width=2),
                 fill="tozeroy",
@@ -177,7 +249,7 @@ def main() -> None:
         fig_perf.add_trace(
             go.Scatter(
                 x=daily["trade_date"],
-                y=daily["drawdown"] * 100.0,
+                y=daily[dd_col] * 100.0,
                 name="Drawdown (%)",
                 line=dict(color="#d62728", width=1.6),
                 fill="tozeroy",
@@ -214,17 +286,28 @@ def main() -> None:
             st.plotly_chart(fig_sec, width="stretch")
 
         with col_r:
-            st.subheader("Market & Asset Allocation")
-            mkt_df = positions.groupby("market", as_index=False)["weight_pct"].sum()
-            mkt_df["weight_100"] = mkt_df["weight_pct"] * 100.0
-            fig_mkt = px.pie(
-                mkt_df,
-                names="market",
-                values="weight_100",
-                hole=0.55,
-                color="market",
-                color_discrete_map={"US": "#1f77b4", "TH": "#2ca02c"},
-            )
+            if scope == "ALL":
+                st.subheader("Market Allocation (US vs. TH)")
+                mkt_df = positions.groupby("market", as_index=False)["weight_pct"].sum()
+                mkt_df["weight_100"] = mkt_df["weight_pct"] * 100.0
+                fig_mkt = px.pie(
+                    mkt_df,
+                    names="market",
+                    values="weight_100",
+                    hole=0.55,
+                    color="market",
+                    color_discrete_map={"US": "#1f77b4", "TH": "#2ca02c"},
+                )
+            else:
+                st.subheader(f"Position Weights ({scope})")
+                pos_pie = positions[["ticker", "weight_pct"]].copy()
+                pos_pie["weight_100"] = pos_pie["weight_pct"] * 100.0
+                fig_mkt = px.pie(
+                    pos_pie,
+                    names="ticker",
+                    values="weight_100",
+                    hole=0.55,
+                )
             fig_mkt.update_traces(textinfo="label+percent")
             fig_mkt.update_layout(height=380, margin=dict(l=10, r=10, t=10, b=10))
             st.plotly_chart(fig_mkt, width="stretch")
@@ -233,12 +316,12 @@ def main() -> None:
     # TAB 2: Risk & Correlation
     # =========================================================================
     with tab2:
-        st.subheader("Rolling 30-Day Annualized Volatility")
-        vol_df = daily.dropna(subset=["rolling_vol_30d_ann"])
+        st.subheader(f"Rolling 30-Day Annualized Volatility ({currency})")
+        vol_df = daily.dropna(subset=[vol_col])
         fig_vol = px.line(
             vol_df,
             x="trade_date",
-            y=vol_df["rolling_vol_30d_ann"] * 100.0,
+            y=vol_df[vol_col] * 100.0,
             labels={"trade_date": "Date", "y": "Annualized Volatility (%)"},
         )
         fig_vol.add_hline(
@@ -251,10 +334,18 @@ def main() -> None:
         fig_vol.update_yaxes(ticksuffix="%")
         st.plotly_chart(fig_vol, width="stretch")
 
-        st.subheader("Cross-Market Return Correlation Matrix (Daily THB Total Returns)")
+        st.subheader(f"Return Correlation Matrix (Daily {currency} Total Returns)")
         aligned_tr = aligned.copy()
-        aligned_tr["tr_thb"] = aligned_tr["adj_close"] * aligned_tr["fx_rate_to_thb"]
-        piv = aligned_tr.pivot(index="trade_date", columns="ticker", values="tr_thb").dropna()
+        if currency == "USD":
+            aligned_tr["tr_val"] = np.where(
+                aligned_tr["currency"] == "USD",
+                aligned_tr["adj_close"],
+                aligned_tr["adj_close"] / aligned_tr["usd_thb"],
+            )
+        else:
+            aligned_tr["tr_val"] = aligned_tr["adj_close"] * aligned_tr["fx_rate_to_thb"]
+
+        piv = aligned_tr.pivot(index="trade_date", columns="ticker", values="tr_val").dropna()
         corr = piv.pct_change().dropna().corr()
 
         fig_corr = px.imshow(
@@ -293,6 +384,8 @@ def main() -> None:
                 margin=dict(l=20, r=20, t=20, b=20),
             )
             st.plotly_chart(fig_fx, width="stretch")
+        else:
+            st.info("Thai equities are denominated in THB and carry zero direct USD/THB translation impact.")
 
         st.subheader("USD/THB Exchange Rate History (3Y)")
         fig_rate = px.line(
@@ -317,7 +410,7 @@ def main() -> None:
         st.subheader("Seasonality-Aware Dividend Audit (H1/H2 Baseline)")
 
         merged_div = div_audit.merge(
-            positions[["ticker", "shares", "fx_rate_to_thb"]],
+            positions[["ticker", "shares", "fx_rate_to_thb", "usd_thb"]],
             on="ticker",
             how="left",
         )
@@ -326,14 +419,15 @@ def main() -> None:
             merged_div["shares"] * merged_div["est_regular_div_ttm"] * merged_div["fx_rate_to_thb"]
         )
 
-        tot_div_thb = float(merged_div["est_total_div_thb"].sum())
-        reg_div_thb = float(merged_div["est_regular_div_thb"].sum())
-        spec_div_thb = max(0.0, tot_div_thb - reg_div_thb)
+        div_divisor = kpis["latest_fx"] if currency == "USD" else 1.0
+        tot_div_disp = float(merged_div["est_total_div_thb"].sum()) / div_divisor
+        reg_div_disp = float(merged_div["est_regular_div_thb"].sum()) / div_divisor
+        spec_div_disp = max(0.0, tot_div_disp - reg_div_disp)
 
         d1, d2, d3 = st.columns(3)
-        d1.metric("Est. TTM Dividends (Total)", fmt_thb(tot_div_thb, privacy_mode))
-        d2.metric("Est. Sustainable Regular Dividends", fmt_thb(reg_div_thb, privacy_mode))
-        d3.metric("Special / Non-Recurring Component", fmt_thb(spec_div_thb, privacy_mode))
+        d1.metric(f"Est. TTM Dividends ({currency})", fmt_money(tot_div_disp, currency, privacy_mode))
+        d2.metric(f"Est. Sustainable Regular ({currency})", fmt_money(reg_div_disp, currency, privacy_mode))
+        d3.metric(f"Special / Non-Recurring ({currency})", fmt_money(spec_div_disp, currency, privacy_mode))
 
         payers = div_audit[div_audit["ttm_yield_pct"] > 0].copy()
         if not payers.empty:
@@ -362,22 +456,35 @@ def main() -> None:
 
         st.subheader("Dividend Trap Screener")
         screen_display = div_screen.copy()
+        if currency == "USD" and "est_annual_div_thb" in screen_display.columns:
+            screen_display["est_annual_div_usd"] = (screen_display["est_annual_div_thb"] / div_divisor).round(2)
+            screen_display = screen_display.drop(columns=["est_annual_div_thb"])
         if privacy_mode:
-            screen_display = screen_display.drop(columns=["est_annual_div_thb"], errors="ignore")
+            screen_display = screen_display.drop(columns=["est_annual_div_thb", "est_annual_div_usd"], errors="ignore")
         st.dataframe(screen_display, width="stretch", hide_index=True)
 
     # =========================================================================
     # TAB 5: Quant Advisor
     # =========================================================================
     with tab5:
-        st.subheader("Constrained Max Sharpe + Risk Parity Rebalancing Plan")
+        st.subheader(f"Constrained Max Sharpe + Risk Parity Plan ({scope} | {currency})")
         advice_df, meta = load_advisor(
             str(DB_PATH),
+            scope=scope,
+            currency=currency,
             rf_rate=rf_rate,
             max_asset_cap=max_asset_cap,
             max_sector_cap=max_sector_cap,
             rebalance_band=rebalance_band,
         )
+
+        if meta["caps_relaxed"]:
+            st.info(
+                f"Dynamic Caps Applied for {scope} ({len(advice_df)} assets): "
+                f"requested Asset {meta['req_asset_cap']*100:.0f}% / Sector {meta['req_sector_cap']*100:.0f}% "
+                f"were automatically relaxed to Asset {meta['eff_asset_cap']*100:.1f}% / "
+                f"Sector {meta['eff_sector_cap']*100:.1f}% for mathematical feasibility."
+            )
 
         curr = meta["current_stats"]
         targ = meta["target_stats"]
@@ -400,8 +507,8 @@ def main() -> None:
             delta=f"{targ['sharpe'] - curr['sharpe']:+.2f} vs Current",
         )
         a4.metric(
-            "Enforced Caps (Asset / Sector)",
-            f"{meta['eff_asset_cap'] * 100:.0f}% / {meta['eff_sector_cap'] * 100:.0f}%",
+            "Effective Caps (Asset / Sector)",
+            f"{meta['eff_asset_cap'] * 100:.1f}% / {meta['eff_sector_cap'] * 100:.1f}%",
             delta="SLSQP Converged" if meta["optimizer_success"] else "Risk-Parity Fallback",
             delta_color="off",
         )
@@ -439,7 +546,8 @@ def main() -> None:
             fig_sc.update_layout(barmode="group", height=380, yaxis_ticksuffix="%", margin=dict(l=10, r=10, t=10, b=10))
             st.plotly_chart(fig_sc, width="stretch")
 
-        st.markdown("**Actionable Rebalancing Plan (Quant Weights + RSI-14 Timing)**")
+        st.markdown(f"**Actionable Rebalancing Plan (Quant Weights + RSI-14 Timing, {currency})**")
+        trade_col_label = f"trade_value_{currency.lower()}"
         disp = advice_df[
             [
                 "ticker",
@@ -447,7 +555,7 @@ def main() -> None:
                 "weight_pct",
                 "target_weight",
                 "weight_diff",
-                "trade_value_thb",
+                "trade_value_display",
                 "rsi_14",
                 "trend_regime",
                 "action",
@@ -458,9 +566,10 @@ def main() -> None:
         disp["target_weight"] = (disp["target_weight"] * 100.0).round(2)
         disp["weight_diff"] = (disp["weight_diff"] * 100.0).round(2)
         if privacy_mode:
-            disp = disp.drop(columns=["trade_value_thb"])
+            disp = disp.drop(columns=["trade_value_display"])
         else:
-            disp["trade_value_thb"] = disp["trade_value_thb"].round(0)
+            disp["trade_value_display"] = disp["trade_value_display"].round(2 if currency == "USD" else 0)
+            disp = disp.rename(columns={"trade_value_display": trade_col_label})
 
         st.dataframe(disp, width="stretch", hide_index=True)
 

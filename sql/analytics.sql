@@ -1,5 +1,5 @@
 -- ============================================================================
--- 1. v_aligned_prices: Cross-market calendar alignment (Date Spine + Forward-Fill)
+-- 1. v_aligned_prices: Cross-market calendar alignment (THB & USD valuations)
 -- ============================================================================
 CREATE OR REPLACE VIEW v_aligned_prices AS
 WITH date_spine AS (
@@ -68,6 +68,7 @@ filled AS (
             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
         ) AS adj_close,
         dividends,
+        usd_thb,
         CASE WHEN currency = 'USD' THEN usd_thb ELSE 1.0 END AS fx_rate_to_thb
     FROM joined
 )
@@ -81,81 +82,167 @@ SELECT
     close_price,
     adj_close,
     dividends,
+    usd_thb,
     fx_rate_to_thb,
     shares * close_price AS value_native,
     shares * close_price * fx_rate_to_thb AS value_thb,
-    shares * adj_close * fx_rate_to_thb AS total_return_value_thb
+    shares * adj_close * fx_rate_to_thb AS total_return_value_thb,
+    CASE
+        WHEN currency = 'USD' THEN shares * close_price
+        ELSE (shares * close_price) / NULLIF(usd_thb, 0)
+    END AS value_usd,
+    CASE
+        WHEN currency = 'USD' THEN shares * adj_close
+        ELSE (shares * adj_close) / NULLIF(usd_thb, 0)
+    END AS total_return_value_usd
 FROM filled
 WHERE close_price IS NOT NULL
-  AND fx_rate_to_thb IS NOT NULL;
+  AND fx_rate_to_thb IS NOT NULL
+  AND usd_thb IS NOT NULL;
 
 
 -- ============================================================================
--- 2. v_daily_portfolio: Daily THB valuation, returns, drawdown & 30D volatility
+-- 2. v_daily_portfolio_scoped: Multi-scope (ALL/TH/US) daily THB & USD metrics
 -- ============================================================================
-CREATE OR REPLACE VIEW v_daily_portfolio AS
-WITH full_coverage_dates AS (
-    -- Keep only dates where every holding has a valid price to avoid Day-1 jumps across holidays
-    SELECT trade_date
-    FROM v_aligned_prices
-    GROUP BY trade_date
-    HAVING COUNT(DISTINCT ticker) = (SELECT COUNT(*) FROM portfolio_holdings)
+CREATE OR REPLACE VIEW v_daily_portfolio_scoped AS
+WITH scope_map AS (
+    SELECT 'ALL' AS scope, ticker FROM portfolio_holdings
+    UNION ALL
+    SELECT market AS scope, ticker FROM portfolio_holdings
+),
+scope_counts AS (
+    SELECT scope, COUNT(DISTINCT ticker) AS expected_assets
+    FROM scope_map
+    GROUP BY scope
+),
+scoped_prices AS (
+    SELECT
+        sm.scope,
+        p.trade_date,
+        p.ticker,
+        p.market,
+        p.value_thb,
+        p.total_return_value_thb,
+        p.value_usd,
+        p.total_return_value_usd,
+        p.usd_thb
+    FROM v_aligned_prices p
+    INNER JOIN scope_map sm ON p.ticker = sm.ticker
+),
+full_coverage_dates AS (
+    -- Keep only dates where every holding within each scope has a valid price
+    SELECT sp.scope, sp.trade_date
+    FROM scoped_prices sp
+    INNER JOIN scope_counts sc ON sp.scope = sc.scope
+    GROUP BY sp.scope, sp.trade_date, sc.expected_assets
+    HAVING COUNT(DISTINCT sp.ticker) = sc.expected_assets
 ),
 daily_agg AS (
     SELECT
-        p.trade_date,
-        SUM(p.value_thb) AS portfolio_value_thb,
-        SUM(p.total_return_value_thb) AS total_return_value_thb,
-        SUM(CASE WHEN p.market = 'US' THEN p.value_thb ELSE 0 END) AS us_value_thb,
-        SUM(CASE WHEN p.market = 'TH' THEN p.value_thb ELSE 0 END) AS th_value_thb,
-        MAX(CASE WHEN p.currency = 'USD' THEN p.fx_rate_to_thb END) AS usd_thb
-    FROM v_aligned_prices p
-    INNER JOIN full_coverage_dates f ON p.trade_date = f.trade_date
-    GROUP BY p.trade_date
+        sp.scope,
+        sp.trade_date,
+        SUM(sp.value_thb) AS portfolio_value_thb,
+        SUM(sp.total_return_value_thb) AS total_return_value_thb,
+        SUM(sp.value_usd) AS portfolio_value_usd,
+        SUM(sp.total_return_value_usd) AS total_return_value_usd,
+        SUM(CASE WHEN sp.market = 'US' THEN sp.value_thb ELSE 0 END) AS us_value_thb,
+        SUM(CASE WHEN sp.market = 'TH' THEN sp.value_thb ELSE 0 END) AS th_value_thb,
+        MAX(sp.usd_thb) AS usd_thb
+    FROM scoped_prices sp
+    INNER JOIN full_coverage_dates f
+        ON sp.scope = f.scope AND sp.trade_date = f.trade_date
+    GROUP BY sp.scope, sp.trade_date
 ),
 with_returns AS (
     SELECT
         *,
-        (total_return_value_thb / NULLIF(LAG(total_return_value_thb) OVER (ORDER BY trade_date), 0)) - 1.0 AS daily_return,
+        (total_return_value_thb / NULLIF(LAG(total_return_value_thb) OVER (PARTITION BY scope ORDER BY trade_date), 0)) - 1.0 AS daily_return_thb,
         MAX(total_return_value_thb) OVER (
-            ORDER BY trade_date
+            PARTITION BY scope ORDER BY trade_date
             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
         ) AS running_peak_thb,
-        FIRST_VALUE(total_return_value_thb) OVER (ORDER BY trade_date) AS initial_tr_value_thb
+        FIRST_VALUE(total_return_value_thb) OVER (PARTITION BY scope ORDER BY trade_date) AS initial_tr_thb,
+        (total_return_value_usd / NULLIF(LAG(total_return_value_usd) OVER (PARTITION BY scope ORDER BY trade_date), 0)) - 1.0 AS daily_return_usd,
+        MAX(total_return_value_usd) OVER (
+            PARTITION BY scope ORDER BY trade_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS running_peak_usd,
+        FIRST_VALUE(total_return_value_usd) OVER (PARTITION BY scope ORDER BY trade_date) AS initial_tr_usd
     FROM daily_agg
 )
 SELECT
+    scope,
     trade_date,
     ROUND(portfolio_value_thb, 2) AS portfolio_value_thb,
     ROUND(total_return_value_thb, 2) AS total_return_value_thb,
+    ROUND(portfolio_value_usd, 2) AS portfolio_value_usd,
+    ROUND(total_return_value_usd, 2) AS total_return_value_usd,
     ROUND(us_value_thb, 2) AS us_value_thb,
     ROUND(th_value_thb, 2) AS th_value_thb,
     ROUND(usd_thb, 4) AS usd_thb,
-    daily_return,
-    (total_return_value_thb / NULLIF(initial_tr_value_thb, 0)) - 1.0 AS cum_return,
-    (total_return_value_thb / NULLIF(running_peak_thb, 0)) - 1.0 AS drawdown,
+    daily_return_thb,
+    (total_return_value_thb / NULLIF(initial_tr_thb, 0)) - 1.0 AS cum_return_thb,
+    (total_return_value_thb / NULLIF(running_peak_thb, 0)) - 1.0 AS drawdown_thb,
     CASE
-        WHEN COUNT(daily_return) OVER (
-            ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        WHEN COUNT(daily_return_thb) OVER (
+            PARTITION BY scope ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
         ) >= 20
-        THEN STDDEV_SAMP(daily_return) OVER (
-            ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        THEN STDDEV_SAMP(daily_return_thb) OVER (
+            PARTITION BY scope ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
         ) * SQRT(252)
         ELSE NULL
-    END AS rolling_vol_30d_ann
+    END AS rolling_vol_30d_thb,
+    daily_return_usd,
+    (total_return_value_usd / NULLIF(initial_tr_usd, 0)) - 1.0 AS cum_return_usd,
+    (total_return_value_usd / NULLIF(running_peak_usd, 0)) - 1.0 AS drawdown_usd,
+    CASE
+        WHEN COUNT(daily_return_usd) OVER (
+            PARTITION BY scope ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        ) >= 20
+        THEN STDDEV_SAMP(daily_return_usd) OVER (
+            PARTITION BY scope ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        ) * SQRT(252)
+        ELSE NULL
+    END AS rolling_vol_30d_usd
 FROM with_returns
+ORDER BY scope, trade_date;
+
+
+-- Backward-compatible combined daily portfolio view
+CREATE OR REPLACE VIEW v_daily_portfolio AS
+SELECT
+    trade_date,
+    portfolio_value_thb,
+    total_return_value_thb,
+    us_value_thb,
+    th_value_thb,
+    usd_thb,
+    daily_return_thb AS daily_return,
+    cum_return_thb AS cum_return,
+    drawdown_thb AS drawdown,
+    rolling_vol_30d_thb AS rolling_vol_30d_ann
+FROM v_daily_portfolio_scoped
+WHERE scope = 'ALL'
 ORDER BY trade_date;
 
 
 -- ============================================================================
--- 3. v_position_summary: Latest holdings snapshot & concentration weights
+-- 3. v_position_summary_scoped: Latest holdings & weights per scope (ALL/TH/US)
 -- ============================================================================
-CREATE OR REPLACE VIEW v_position_summary AS
-WITH latest_date AS (
-    SELECT MAX(trade_date) AS max_dt FROM v_daily_portfolio
+CREATE OR REPLACE VIEW v_position_summary_scoped AS
+WITH scope_map AS (
+    SELECT 'ALL' AS scope, ticker FROM portfolio_holdings
+    UNION ALL
+    SELECT market AS scope, ticker FROM portfolio_holdings
+),
+latest_dates AS (
+    SELECT scope, MAX(trade_date) AS max_dt
+    FROM v_daily_portfolio_scoped
+    GROUP BY scope
 ),
 latest_pos AS (
     SELECT
+        sm.scope,
         p.trade_date,
         p.ticker,
         COALESCE(m.company_name, p.ticker) AS company_name,
@@ -166,21 +253,52 @@ latest_pos AS (
         p.shares,
         p.avg_cost,
         p.close_price AS latest_price,
+        p.usd_thb,
         p.fx_rate_to_thb,
         p.shares * p.avg_cost AS cost_native,
         p.value_native,
         p.value_thb,
+        p.value_usd,
         (p.close_price / NULLIF(p.avg_cost, 0)) - 1.0 AS unrealized_pnl_pct
     FROM v_aligned_prices p
-    INNER JOIN latest_date l ON p.trade_date = l.max_dt
+    INNER JOIN scope_map sm ON p.ticker = sm.ticker
+    INNER JOIN latest_dates l ON sm.scope = l.scope AND p.trade_date = l.max_dt
     LEFT JOIN dim_assets m ON p.ticker = m.ticker
 )
 SELECT
     *,
-    value_thb / NULLIF(SUM(value_thb) OVER (), 0) AS weight_pct,
-    SUM(value_thb) OVER (PARTITION BY sector) / NULLIF(SUM(value_thb) OVER (), 0) AS sector_weight_pct,
-    SUM(value_thb) OVER (PARTITION BY market) / NULLIF(SUM(value_thb) OVER (), 0) AS market_weight_pct
+    value_thb / NULLIF(SUM(value_thb) OVER (PARTITION BY scope), 0) AS weight_pct,
+    SUM(value_thb) OVER (PARTITION BY scope, sector) / NULLIF(SUM(value_thb) OVER (PARTITION BY scope), 0) AS sector_weight_pct,
+    SUM(value_thb) OVER (PARTITION BY scope, market) / NULLIF(SUM(value_thb) OVER (PARTITION BY scope), 0) AS market_weight_pct
 FROM latest_pos
+ORDER BY scope, value_thb DESC;
+
+
+-- Backward-compatible combined position summary view
+CREATE OR REPLACE VIEW v_position_summary AS
+SELECT
+    trade_date,
+    ticker,
+    company_name,
+    sector,
+    asset_type,
+    market,
+    currency,
+    shares,
+    avg_cost,
+    latest_price,
+    usd_thb,
+    fx_rate_to_thb,
+    cost_native,
+    value_native,
+    value_thb,
+    value_usd,
+    unrealized_pnl_pct,
+    weight_pct,
+    sector_weight_pct,
+    market_weight_pct
+FROM v_position_summary_scoped
+WHERE scope = 'ALL'
 ORDER BY value_thb DESC;
 
 
@@ -339,7 +457,6 @@ div_events AS (
       AND p.dividends > 0
 ),
 seasonal_baseline AS (
-    -- Compare H1 final payouts against historical H1 payouts, and H2 interims against H2
     SELECT
         ticker,
         payout_half,

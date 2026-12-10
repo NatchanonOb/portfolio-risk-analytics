@@ -1,7 +1,7 @@
-duckdb
-numpy
-pandas
-plotly
-requests
-scipy
-streamlit
+duckdb>=1.1.0
+numpy>=1.26.0
+pandas>=2.2.0
+plotly>=5.24.0
+requests>=2.32.0
+scipy>=1.13.0
+streamlit>=1.50.0

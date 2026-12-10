@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 import duckdb
 import numpy as np
@@ -62,6 +63,49 @@ def compute_technical_signals(prices_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def compute_feasible_caps(
+    tickers: list[str],
+    sectors: dict[str, str],
+    req_asset_cap: float,
+    req_sector_cap: float,
+) -> tuple[float, float, bool]:
+    """Compute mathematically feasible asset and sector caps for any portfolio universe."""
+    n = len(tickers)
+    if n <= 1:
+        return 1.0, 1.0, (req_asset_cap < 1.0 or req_sector_cap < 1.0)
+
+    unique_sectors = sorted(set(sectors.get(t, "Other") for t in tickers))
+    sector_counts = {
+        sec: sum(1 for t in tickers if sectors.get(t, "Other") == sec)
+        for sec in unique_sectors
+    }
+
+    eff_asset_cap = max(req_asset_cap, 1.0 / n + 1e-4)
+    eff_sector_cap = max(req_sector_cap, 1.0 / max(len(unique_sectors), 1) + 1e-4)
+
+    def _total_capacity(a_cap: float, s_cap: float) -> float:
+        return sum(min(s_cap, cnt * a_cap) for cnt in sector_counts.values())
+
+    if _total_capacity(eff_asset_cap, eff_sector_cap) < 1.0 + 1e-4:
+        if sum(cnt * eff_asset_cap for cnt in sector_counts.values()) >= 1.0 + 1e-4:
+            lo, hi = eff_sector_cap, 1.0
+            for _ in range(30):
+                mid = 0.5 * (lo + hi)
+                if _total_capacity(eff_asset_cap, mid) >= 1.0 + 1e-4:
+                    hi = mid
+                else:
+                    lo = mid
+            eff_sector_cap = hi
+        else:
+            eff_asset_cap = min(1.0, 1.0 / n + 0.02)
+            eff_sector_cap = min(1.0, max(eff_sector_cap, 1.0 / max(len(unique_sectors), 1) + 0.02))
+            if _total_capacity(eff_asset_cap, eff_sector_cap) < 1.0 + 1e-4:
+                eff_sector_cap = 1.0
+
+    relaxed = (eff_asset_cap > req_asset_cap + 1e-6) or (eff_sector_cap > req_sector_cap + 1e-6)
+    return min(eff_asset_cap, 1.0), min(eff_sector_cap, 1.0), relaxed
+
+
 def enforce_weight_caps(
     weights: np.ndarray,
     tickers: list[str],
@@ -70,7 +114,7 @@ def enforce_weight_caps(
     max_sector_weight: float,
     max_iter: int = 100,
     tol: float = 1e-9,
-) -> tuple[np.ndarray, float, float]:
+) -> tuple[np.ndarray, float, float, bool]:
     """
     Iteratively project a portfolio weight vector onto the feasible simplex:
       - w_i >= 0, sum(w) = 1
@@ -81,32 +125,24 @@ def enforce_weight_caps(
     w = np.clip(np.asarray(weights, dtype=float), 0.0, None)
     w = (w / w.sum()) if w.sum() > 0 else np.ones(n, dtype=float) / n
 
+    eff_asset_cap, eff_sector_cap, caps_relaxed = compute_feasible_caps(
+        tickers, sectors, max_asset_weight, max_sector_weight
+    )
+
     unique_sectors = sorted(set(sectors.get(t, "Other") for t in tickers))
     sector_indices = {
         sec: [i for i, t in enumerate(tickers) if sectors.get(t, "Other") == sec]
         for sec in unique_sectors
     }
 
-    # Relax caps only if mathematically infeasible for small universes
-    eff_asset_cap = max(max_asset_weight, 1.0 / n + 1e-6)
-    eff_sector_cap = max(max_sector_weight, 1.0 / max(len(unique_sectors), 1) + 1e-6)
-
-    total_cap = sum(min(eff_sector_cap, len(idx) * eff_asset_cap) for idx in sector_indices.values())
-    if total_cap < 1.0 - 1e-6:
-        eff_sector_cap = 1.0
-        eff_asset_cap = max(eff_asset_cap, 1.0 / n + 1e-6)
-
     for _ in range(max_iter):
-        # 1. Clip individual asset weights
         w = np.minimum(w, eff_asset_cap)
 
-        # 2. Scale down any sector exceeding the sector cap
         for idx in sector_indices.values():
             sec_sum = float(w[idx].sum())
             if sec_sum > eff_sector_cap + tol:
                 w[idx] *= eff_sector_cap / sec_sum
 
-        # 3. Redistribute remaining weight to uncapped assets in uncapped sectors
         deficit = 1.0 - float(w.sum())
         if abs(deficit) <= tol:
             break
@@ -137,7 +173,7 @@ def enforce_weight_caps(
 
     if w.sum() > 0:
         w = w / w.sum()
-    return w, eff_asset_cap, eff_sector_cap
+    return w, eff_asset_cap, eff_sector_cap, caps_relaxed
 
 
 def optimize_portfolio_weights(
@@ -155,16 +191,15 @@ def optimize_portfolio_weights(
     tickers = list(returns_df.columns)
     n = len(tickers)
 
-    # Shrink historical annualized returns toward the cross-sectional mean to curb overfitting
     raw_mu = returns_df.mean() * 252.0
     mu = 0.5 * raw_mu + 0.5 * float(raw_mu.mean())
     cov = returns_df.cov() * 252.0
     vols = np.sqrt(np.diag(cov.values))
 
-    # 1. Inverse-volatility Risk Parity baseline (projected onto asset & sector caps)
+    # 1. Cap-aware inverse-volatility Risk Parity baseline
     inv_vol = np.where(vols > 0, 1.0 / vols, 0.0)
     w_rp_raw = inv_vol / inv_vol.sum() if inv_vol.sum() > 0 else np.ones(n) / n
-    w_rp, eff_asset_cap, eff_sector_cap = enforce_weight_caps(
+    w_rp, eff_asset_cap, eff_sector_cap, caps_relaxed = enforce_weight_caps(
         w_rp_raw, tickers, sectors, max_asset_weight, max_sector_weight
     )
 
@@ -200,13 +235,13 @@ def optimize_portfolio_weights(
         options={"maxiter": 500, "ftol": 1e-9},
     )
     w_sharpe = res.x if res.success else w_rp.copy()
-    w_sharpe, _, _ = enforce_weight_caps(
+    w_sharpe, _, _, _ = enforce_weight_caps(
         w_sharpe, tickers, sectors, eff_asset_cap, eff_sector_cap
     )
 
     # 3. Blend Constrained Max Sharpe with Risk Parity and enforce strict post-blend caps
     w_blend = blend_sharpe_ratio * w_sharpe + (1.0 - blend_sharpe_ratio) * w_rp
-    w_target, _, _ = enforce_weight_caps(
+    w_target, _, _, _ = enforce_weight_caps(
         w_blend, tickers, sectors, eff_asset_cap, eff_sector_cap
     )
 
@@ -218,8 +253,11 @@ def optimize_portfolio_weights(
 
     meta = {
         "optimizer_success": bool(res.success),
+        "req_asset_cap": max_asset_weight,
+        "req_sector_cap": max_sector_weight,
         "eff_asset_cap": eff_asset_cap,
         "eff_sector_cap": eff_sector_cap,
+        "caps_relaxed": caps_relaxed,
         "target_stats": _stats(w_target),
         "sharpe_stats": _stats(w_sharpe),
         "rp_stats": _stats(w_rp),
@@ -235,28 +273,65 @@ def optimize_portfolio_weights(
 
 def generate_portfolio_advice(
     db_path: str | Path = DB_PATH,
+    scope: str = "ALL",
+    display_currency: str = "THB",
     rf_rate: float = 0.025,
     max_asset_weight: float = 0.20,
     max_sector_weight: float = 0.25,
     rebalance_band: float = 0.02,
 ) -> tuple[pd.DataFrame, dict]:
-    """Build end-to-end rebalancing recommendations combining quant weights, technicals, and dividend audit."""
+    """Build multi-scope rebalancing recommendations in the selected reporting currency (THB or USD)."""
+    scope = scope.upper()
+    display_currency = display_currency.upper()
+    if scope not in {"ALL", "TH", "US"}:
+        raise ValueError(f"Unsupported scope '{scope}'. Expected ALL, TH, or US.")
+    if display_currency not in {"THB", "USD"}:
+        raise ValueError(f"Unsupported currency '{display_currency}'. Expected THB or USD.")
+
     con = duckdb.connect(str(db_path), read_only=True)
-    pos_df = con.execute("SELECT * FROM v_position_summary").df()
-    prices_df = con.execute("""
-        SELECT trade_date, ticker, close_price, adj_close, fx_rate_to_thb
-        FROM v_aligned_prices
-        ORDER BY trade_date, ticker
-    """).df()
+    pos_df = con.execute(
+        "SELECT * FROM v_position_summary_scoped WHERE scope = ? ORDER BY value_thb DESC",
+        [scope],
+    ).df()
+
+    if scope == "ALL":
+        prices_df = con.execute("""
+            SELECT trade_date, ticker, market, currency, close_price, adj_close, fx_rate_to_thb, usd_thb
+            FROM v_aligned_prices
+            ORDER BY trade_date, ticker
+        """).df()
+    else:
+        prices_df = con.execute(
+            """
+            SELECT trade_date, ticker, market, currency, close_price, adj_close, fx_rate_to_thb, usd_thb
+            FROM v_aligned_prices
+            WHERE market = ?
+            ORDER BY trade_date, ticker
+            """,
+            [scope],
+        ).df()
+
     div_audit_df = con.execute("SELECT * FROM v_dividend_audit").df()
     con.close()
 
-    # Build THB total-return matrix per ticker
-    prices_df["tr_thb"] = prices_df["adj_close"] * prices_df["fx_rate_to_thb"]
-    piv = prices_df.pivot(index="trade_date", columns="ticker", values="tr_thb").dropna()
+    if pos_df.empty:
+        raise ValueError(f"No holdings available for scope '{scope}'.")
+
+    # Build total-return price series per ticker in the selected reporting currency
+    if display_currency == "USD":
+        prices_df["tr_reporting"] = np.where(
+            prices_df["currency"] == "USD",
+            prices_df["adj_close"],
+            prices_df["adj_close"] / prices_df["usd_thb"],
+        )
+        val_col = "value_usd"
+    else:
+        prices_df["tr_reporting"] = prices_df["adj_close"] * prices_df["fx_rate_to_thb"]
+        val_col = "value_thb"
+
+    piv = prices_df.pivot(index="trade_date", columns="ticker", values="tr_reporting").dropna()
     returns_df = piv.pct_change().dropna()
 
-    # Align ticker order with current holdings
     tickers = [t for t in pos_df["ticker"].tolist() if t in returns_df.columns]
     returns_df = returns_df[tickers]
     sectors = dict(zip(pos_df["ticker"], pos_df["sector"]))
@@ -285,8 +360,8 @@ def generate_portfolio_advice(
         "sharpe": (curr_ret - rf_rate) / curr_vol if curr_vol > 0 else np.nan,
     }
 
-    total_value_thb = float(pos_df["value_thb"].sum())
-    df = pos_df[["ticker", "market", "sector", "value_thb", "weight_pct"]].copy()
+    total_value_display = float(pos_df[val_col].sum())
+    df = pos_df[["ticker", "market", "sector", "value_thb", "value_usd", "weight_pct"]].copy()
     df = df.merge(tech_df, on="ticker", how="left")
     df = df.merge(
         div_audit_df[["ticker", "ttm_yield_pct", "regular_yield_pct", "audit_status"]],
@@ -298,7 +373,9 @@ def generate_portfolio_advice(
     df["max_sharpe_weight"] = df["ticker"].map(w_sharpe)
     df["risk_parity_weight"] = df["ticker"].map(w_rp)
     df["weight_diff"] = df["target_weight"] - df["weight_pct"]
-    df["trade_value_thb"] = df["weight_diff"] * total_value_thb
+    df["trade_value_thb"] = df["weight_diff"] * float(pos_df["value_thb"].sum())
+    df["trade_value_usd"] = df["weight_diff"] * float(pos_df["value_usd"].sum())
+    df["trade_value_display"] = df["weight_diff"] * total_value_display
 
     actions = []
     rationale = []
@@ -326,7 +403,7 @@ def generate_portfolio_advice(
                 rationale.append(f"Underweight by {diff*100:.1f}% with neutral momentum")
         else:
             actions.append("HOLD")
-            note = "Within +/-2% target band"
+            note = f"Within +/-{rebalance_band*100:.0f}% target band"
             if "Special" in audit:
                 note += " (watch special dividend distortion)"
             rationale.append(note)
@@ -334,20 +411,36 @@ def generate_portfolio_advice(
     df["action"] = actions
     df["rationale"] = rationale
     df = df.sort_values("weight_diff", ascending=True).reset_index(drop=True)
-    meta["total_value_thb"] = total_value_thb
+    meta["scope"] = scope
+    meta["display_currency"] = display_currency
+    meta["total_value_display"] = total_value_display
     return df, meta
 
 
 if __name__ == "__main__":
-    advice_df, meta = generate_portfolio_advice()
+    parser = argparse.ArgumentParser(description="Multi-scope Quant Portfolio Advisor")
+    parser.add_argument("--scope", choices=["ALL", "TH", "US"], default="ALL")
+    parser.add_argument("--currency", choices=["THB", "USD"], default="THB")
+    parser.add_argument("--asset-cap", type=float, default=0.20)
+    parser.add_argument("--sector-cap", type=float, default=0.25)
+    args = parser.parse_args()
+
+    advice_df, meta = generate_portfolio_advice(
+        scope=args.scope,
+        display_currency=args.currency,
+        max_asset_weight=args.asset_cap,
+        max_sector_weight=args.sector_cap,
+    )
     c = meta["current_stats"]
     t = meta["target_stats"]
+    ccy = meta["display_currency"]
 
-    print("=== Quant Portfolio Advisor (Constrained Max Sharpe + Risk Parity) ===")
+    print(f"=== Quant Portfolio Advisor | Scope: {meta['scope']} | Currency: {ccy} ===")
     print(f"Optimizer Converged : {meta['optimizer_success']}")
+    relax_note = " (auto-relaxed for feasibility)" if meta["caps_relaxed"] else ""
     print(
         f"Effective Caps      : Asset <= {meta['eff_asset_cap']*100:.1f}% | "
-        f"Sector <= {meta['eff_sector_cap']*100:.1f}%"
+        f"Sector <= {meta['eff_sector_cap']*100:.1f}%{relax_note}"
     )
     print(
         f"Current Portfolio   : Exp Return {c['exp_return']*100:+.2f}% | "
@@ -364,7 +457,7 @@ if __name__ == "__main__":
         "weight_pct",
         "target_weight",
         "weight_diff",
-        "trade_value_thb",
+        "trade_value_display",
         "rsi_14",
         "trend_regime",
         "action",
@@ -372,10 +465,11 @@ if __name__ == "__main__":
     display_df = advice_df[cols].copy()
     for col in ["weight_pct", "target_weight", "weight_diff"]:
         display_df[col] = (display_df[col] * 100).round(2)
-    display_df["trade_value_thb"] = display_df["trade_value_thb"].round(0)
+    display_df["trade_value_display"] = display_df["trade_value_display"].round(2 if ccy == "USD" else 0)
+    display_df = display_df.rename(columns={"trade_value_display": f"trade_{ccy.lower()}"})
     print(display_df.to_string(index=False))
 
-    print("\n--- Post-Blend Sector Weights (Strictly Enforced) ---")
+    print("\n--- Post-Blend Sector Weights ---")
     sec_summary = (
         advice_df.groupby("sector", as_index=False)[["weight_pct", "target_weight"]]
         .sum()
