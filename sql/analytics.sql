@@ -313,3 +313,88 @@ SELECT
     END AS dividend_status
 FROM base
 ORDER BY ttm_yield_pct DESC;
+
+
+-- ============================================================================
+-- 6. v_dividend_audit: Detect abnormal / special dividend spikes (3Y baseline)
+-- ============================================================================
+CREATE OR REPLACE VIEW v_dividend_audit AS
+WITH bounds AS (
+    SELECT
+        MAX(trade_date) AS end_dt,
+        CAST(MAX(trade_date) - INTERVAL 365 DAY AS DATE) AS dt_1y_ago
+    FROM v_daily_portfolio
+),
+div_events AS (
+    SELECT
+        p.ticker,
+        p.trade_date,
+        p.dividends
+    FROM raw_prices p
+    WHERE p.ticker <> 'THB=X'
+      AND p.dividends > 0
+),
+ticker_baseline AS (
+    SELECT
+        ticker,
+        COUNT(*) AS payout_count_3y,
+        MEDIAN(dividends) AS median_payout
+    FROM div_events
+    GROUP BY ticker
+),
+ttm_classified AS (
+    SELECT
+        e.ticker,
+        e.trade_date,
+        e.dividends,
+        b.median_payout,
+        CASE
+            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN 1
+            ELSE 0
+        END AS is_anomaly,
+        CASE
+            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN b.median_payout
+            ELSE e.dividends
+        END AS regular_component,
+        CASE
+            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN e.dividends - b.median_payout
+            ELSE 0.0
+        END AS special_component
+    FROM div_events e
+    CROSS JOIN bounds dt
+    INNER JOIN ticker_baseline b ON e.ticker = b.ticker
+    WHERE e.trade_date > dt.dt_1y_ago
+),
+ttm_agg AS (
+    SELECT
+        ticker,
+        COUNT(*) AS payout_count_ttm,
+        SUM(dividends) AS ttm_div_total,
+        SUM(regular_component) AS est_regular_div_ttm,
+        SUM(special_component) AS est_special_div_ttm,
+        SUM(is_anomaly) AS anomaly_events_ttm
+    FROM ttm_classified
+    GROUP BY ticker
+)
+SELECT
+    s.ticker,
+    s.market,
+    s.sector,
+    COALESCE(a.payout_count_ttm, 0) AS payout_count_ttm,
+    ROUND(COALESCE(a.ttm_div_total, 0.0), 4) AS ttm_div_total,
+    ROUND(COALESCE(a.est_regular_div_ttm, 0.0), 4) AS est_regular_div_ttm,
+    ROUND(COALESCE(a.est_special_div_ttm, 0.0), 4) AS est_special_div_ttm,
+    ROUND((COALESCE(a.ttm_div_total, 0.0) / NULLIF(s.latest_price, 0)) * 100.0, 2) AS ttm_yield_pct,
+    ROUND((COALESCE(a.est_regular_div_ttm, 0.0) / NULLIF(s.latest_price, 0)) * 100.0, 2) AS regular_yield_pct,
+    CASE
+        WHEN COALESCE(a.ttm_div_total, 0.0) = 0 THEN 'No Dividends'
+        WHEN COALESCE(a.anomaly_events_ttm, 0) > 0
+             AND (a.est_special_div_ttm / NULLIF(a.ttm_div_total, 0)) >= 0.25
+            THEN 'Special Dividend Spike'
+        WHEN COALESCE(a.anomaly_events_ttm, 0) > 0
+            THEN 'Elevated Payout (Review)'
+        ELSE 'Regular / Consistent'
+    END AS audit_status
+FROM v_position_summary s
+LEFT JOIN ttm_agg a ON s.ticker = a.ticker
+ORDER BY ttm_yield_pct DESC;
