@@ -316,7 +316,7 @@ ORDER BY ttm_yield_pct DESC;
 
 
 -- ============================================================================
--- 6. v_dividend_audit: Detect abnormal / special dividend spikes (3Y baseline)
+-- 6. v_dividend_audit: Seasonality-aware (H1/H2) special dividend anomaly audit
 -- ============================================================================
 CREATE OR REPLACE VIEW v_dividend_audit AS
 WITH bounds AS (
@@ -329,16 +329,30 @@ div_events AS (
     SELECT
         p.ticker,
         p.trade_date,
-        p.dividends
+        p.dividends,
+        CASE
+            WHEN EXTRACT(MONTH FROM p.trade_date) <= 6 THEN 'H1'
+            ELSE 'H2'
+        END AS payout_half
     FROM raw_prices p
     WHERE p.ticker <> 'THB=X'
       AND p.dividends > 0
+),
+seasonal_baseline AS (
+    -- Compare H1 final payouts against historical H1 payouts, and H2 interims against H2
+    SELECT
+        ticker,
+        payout_half,
+        COUNT(*) AS half_count_3y,
+        MEDIAN(dividends) AS half_median_payout
+    FROM div_events
+    GROUP BY ticker, payout_half
 ),
 ticker_baseline AS (
     SELECT
         ticker,
         COUNT(*) AS payout_count_3y,
-        MEDIAN(dividends) AS median_payout
+        MEDIAN(dividends) AS overall_median_payout
     FROM div_events
     GROUP BY ticker
 ),
@@ -346,23 +360,38 @@ ttm_classified AS (
     SELECT
         e.ticker,
         e.trade_date,
+        e.payout_half,
         e.dividends,
-        b.median_payout,
         CASE
-            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN 1
+            WHEN sb.half_count_3y >= 2 THEN sb.half_median_payout
+            ELSE tb.overall_median_payout
+        END AS ref_median,
+        CASE
+            WHEN (sb.half_count_3y >= 2 AND e.dividends > sb.half_median_payout * 1.50)
+              OR (sb.half_count_3y < 2 AND tb.payout_count_3y >= 3 AND e.dividends > tb.overall_median_payout * 1.50)
+            THEN 1
             ELSE 0
         END AS is_anomaly,
         CASE
-            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN b.median_payout
+            WHEN sb.half_count_3y >= 2 AND e.dividends > sb.half_median_payout * 1.50
+                THEN sb.half_median_payout
+            WHEN sb.half_count_3y < 2 AND tb.payout_count_3y >= 3 AND e.dividends > tb.overall_median_payout * 1.50
+                THEN tb.overall_median_payout
             ELSE e.dividends
         END AS regular_component,
         CASE
-            WHEN b.payout_count_3y >= 3 AND e.dividends > b.median_payout * 1.60 THEN e.dividends - b.median_payout
+            WHEN sb.half_count_3y >= 2 AND e.dividends > sb.half_median_payout * 1.50
+                THEN e.dividends - sb.half_median_payout
+            WHEN sb.half_count_3y < 2 AND tb.payout_count_3y >= 3 AND e.dividends > tb.overall_median_payout * 1.50
+                THEN e.dividends - tb.overall_median_payout
             ELSE 0.0
         END AS special_component
     FROM div_events e
     CROSS JOIN bounds dt
-    INNER JOIN ticker_baseline b ON e.ticker = b.ticker
+    INNER JOIN seasonal_baseline sb
+        ON e.ticker = sb.ticker AND e.payout_half = sb.payout_half
+    INNER JOIN ticker_baseline tb
+        ON e.ticker = tb.ticker
     WHERE e.trade_date > dt.dt_1y_ago
 ),
 ttm_agg AS (

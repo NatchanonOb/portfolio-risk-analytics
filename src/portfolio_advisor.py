@@ -62,6 +62,84 @@ def compute_technical_signals(prices_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def enforce_weight_caps(
+    weights: np.ndarray,
+    tickers: list[str],
+    sectors: dict[str, str],
+    max_asset_weight: float,
+    max_sector_weight: float,
+    max_iter: int = 100,
+    tol: float = 1e-9,
+) -> tuple[np.ndarray, float, float]:
+    """
+    Iteratively project a portfolio weight vector onto the feasible simplex:
+      - w_i >= 0, sum(w) = 1
+      - w_i <= eff_asset_cap
+      - sum_{i in sector s} w_i <= eff_sector_cap
+    """
+    n = len(tickers)
+    w = np.clip(np.asarray(weights, dtype=float), 0.0, None)
+    w = (w / w.sum()) if w.sum() > 0 else np.ones(n, dtype=float) / n
+
+    unique_sectors = sorted(set(sectors.get(t, "Other") for t in tickers))
+    sector_indices = {
+        sec: [i for i, t in enumerate(tickers) if sectors.get(t, "Other") == sec]
+        for sec in unique_sectors
+    }
+
+    # Relax caps only if mathematically infeasible for small universes
+    eff_asset_cap = max(max_asset_weight, 1.0 / n + 1e-6)
+    eff_sector_cap = max(max_sector_weight, 1.0 / max(len(unique_sectors), 1) + 1e-6)
+
+    total_cap = sum(min(eff_sector_cap, len(idx) * eff_asset_cap) for idx in sector_indices.values())
+    if total_cap < 1.0 - 1e-6:
+        eff_sector_cap = 1.0
+        eff_asset_cap = max(eff_asset_cap, 1.0 / n + 1e-6)
+
+    for _ in range(max_iter):
+        # 1. Clip individual asset weights
+        w = np.minimum(w, eff_asset_cap)
+
+        # 2. Scale down any sector exceeding the sector cap
+        for idx in sector_indices.values():
+            sec_sum = float(w[idx].sum())
+            if sec_sum > eff_sector_cap + tol:
+                w[idx] *= eff_sector_cap / sec_sum
+
+        # 3. Redistribute remaining weight to uncapped assets in uncapped sectors
+        deficit = 1.0 - float(w.sum())
+        if abs(deficit) <= tol:
+            break
+
+        if deficit > 0:
+            sec_room = {
+                sec: max(0.0, eff_sector_cap - float(w[idx].sum()))
+                for sec, idx in sector_indices.items()
+            }
+            room = np.zeros(n, dtype=float)
+            for i, t in enumerate(tickers):
+                sec = sectors.get(t, "Other")
+                room[i] = min(max(0.0, eff_asset_cap - w[i]), sec_room[sec])
+
+            eligible = room > tol
+            if not np.any(eligible):
+                break
+
+            base = np.where(eligible, np.maximum(w, 1e-6), 0.0)
+            base_sum = float(base.sum())
+            if base_sum <= 0:
+                break
+
+            add = np.minimum(deficit * (base / base_sum), room)
+            w += add
+        else:
+            w = w / w.sum()
+
+    if w.sum() > 0:
+        w = w / w.sum()
+    return w, eff_asset_cap, eff_sector_cap
+
+
 def optimize_portfolio_weights(
     returns_df: pd.DataFrame,
     sectors: dict[str, str],
@@ -71,8 +149,8 @@ def optimize_portfolio_weights(
     blend_sharpe_ratio: float = 0.60,
 ) -> tuple[pd.Series, pd.Series, pd.Series, dict]:
     """
-    Compute Constrained Max Sharpe (SLSQP) and Inverse-Volatility Risk Parity weights,
-    then blend them for a balanced risk-adjusted allocation.
+    Compute Constrained Max Sharpe (SLSQP) and Cap-Aware Inverse-Volatility Risk Parity weights,
+    then blend and re-project to strictly enforce post-blend asset and sector caps.
     """
     tickers = list(returns_df.columns)
     n = len(tickers)
@@ -83,14 +161,15 @@ def optimize_portfolio_weights(
     cov = returns_df.cov() * 252.0
     vols = np.sqrt(np.diag(cov.values))
 
-    # 1. Inverse-volatility Risk Parity baseline
+    # 1. Inverse-volatility Risk Parity baseline (projected onto asset & sector caps)
     inv_vol = np.where(vols > 0, 1.0 / vols, 0.0)
-    w_rp = inv_vol / inv_vol.sum() if inv_vol.sum() > 0 else np.ones(n) / n
+    w_rp_raw = inv_vol / inv_vol.sum() if inv_vol.sum() > 0 else np.ones(n) / n
+    w_rp, eff_asset_cap, eff_sector_cap = enforce_weight_caps(
+        w_rp_raw, tickers, sectors, max_asset_weight, max_sector_weight
+    )
 
     # 2. Constrained Maximum Sharpe via SLSQP
-    eff_asset_cap = max(max_asset_weight, 1.0 / n + 1e-4)
     unique_sectors = sorted(set(sectors.get(t, "Other") for t in tickers))
-    eff_sector_cap = max(max_sector_weight, 1.0 / max(len(unique_sectors), 1) + 1e-4)
 
     def neg_sharpe(w: np.ndarray) -> float:
         port_ret = float(np.dot(w, mu.values))
@@ -110,7 +189,7 @@ def optimize_portfolio_weights(
         )
 
     bounds = [(0.0, eff_asset_cap) for _ in range(n)]
-    w0 = np.ones(n) / n
+    w0 = w_rp.copy()
 
     res = minimize(
         neg_sharpe,
@@ -121,12 +200,15 @@ def optimize_portfolio_weights(
         options={"maxiter": 500, "ftol": 1e-9},
     )
     w_sharpe = res.x if res.success else w_rp.copy()
-    w_sharpe = np.clip(w_sharpe, 0.0, 1.0)
-    w_sharpe = w_sharpe / w_sharpe.sum()
+    w_sharpe, _, _ = enforce_weight_caps(
+        w_sharpe, tickers, sectors, eff_asset_cap, eff_sector_cap
+    )
 
-    # 3. Blend Constrained Max Sharpe with Risk Parity
-    w_target = blend_sharpe_ratio * w_sharpe + (1.0 - blend_sharpe_ratio) * w_rp
-    w_target = w_target / w_target.sum()
+    # 3. Blend Constrained Max Sharpe with Risk Parity and enforce strict post-blend caps
+    w_blend = blend_sharpe_ratio * w_sharpe + (1.0 - blend_sharpe_ratio) * w_rp
+    w_target, _, _ = enforce_weight_caps(
+        w_blend, tickers, sectors, eff_asset_cap, eff_sector_cap
+    )
 
     def _stats(w: np.ndarray) -> dict:
         r = float(np.dot(w, mu.values))
@@ -264,6 +346,10 @@ if __name__ == "__main__":
     print("=== Quant Portfolio Advisor (Constrained Max Sharpe + Risk Parity) ===")
     print(f"Optimizer Converged : {meta['optimizer_success']}")
     print(
+        f"Effective Caps      : Asset <= {meta['eff_asset_cap']*100:.1f}% | "
+        f"Sector <= {meta['eff_sector_cap']*100:.1f}%"
+    )
+    print(
         f"Current Portfolio   : Exp Return {c['exp_return']*100:+.2f}% | "
         f"Vol {c['ann_vol']*100:.2f}% | Sharpe {c['sharpe']:.2f}"
     )
@@ -289,7 +375,7 @@ if __name__ == "__main__":
     display_df["trade_value_thb"] = display_df["trade_value_thb"].round(0)
     print(display_df.to_string(index=False))
 
-    print("\n--- Post-Blend Sector Weights ---")
+    print("\n--- Post-Blend Sector Weights (Strictly Enforced) ---")
     sec_summary = (
         advice_df.groupby("sector", as_index=False)[["weight_pct", "target_weight"]]
         .sum()
