@@ -1,0 +1,315 @@
+-- ============================================================================
+-- 1. v_aligned_prices: Cross-market calendar alignment (Date Spine + Forward-Fill)
+-- ============================================================================
+CREATE OR REPLACE VIEW v_aligned_prices AS
+WITH date_spine AS (
+    SELECT DISTINCT trade_date
+    FROM raw_prices
+    WHERE ticker <> 'THB=X'
+),
+fx_raw AS (
+    SELECT trade_date, close_price AS usd_thb
+    FROM raw_prices
+    WHERE ticker = 'THB=X'
+),
+fx_aligned AS (
+    SELECT
+        d.trade_date,
+        LAST_VALUE(f.usd_thb IGNORE NULLS) OVER (
+            ORDER BY d.trade_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS usd_thb
+    FROM date_spine d
+    LEFT JOIN fx_raw f ON d.trade_date = f.trade_date
+),
+grid AS (
+    SELECT
+        d.trade_date,
+        h.ticker,
+        h.market,
+        h.currency,
+        h.shares,
+        h.avg_cost
+    FROM date_spine d
+    CROSS JOIN portfolio_holdings h
+),
+joined AS (
+    SELECT
+        g.trade_date,
+        g.ticker,
+        g.market,
+        g.currency,
+        g.shares,
+        g.avg_cost,
+        p.close_price AS raw_close,
+        p.adj_close AS raw_adj_close,
+        COALESCE(p.dividends, 0.0) AS dividends,
+        fx.usd_thb
+    FROM grid g
+    LEFT JOIN raw_prices p
+        ON g.trade_date = p.trade_date AND g.ticker = p.ticker
+    LEFT JOIN fx_aligned fx
+        ON g.trade_date = fx.trade_date
+),
+filled AS (
+    SELECT
+        trade_date,
+        ticker,
+        market,
+        currency,
+        shares,
+        avg_cost,
+        LAST_VALUE(raw_close IGNORE NULLS) OVER (
+            PARTITION BY ticker ORDER BY trade_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS close_price,
+        LAST_VALUE(raw_adj_close IGNORE NULLS) OVER (
+            PARTITION BY ticker ORDER BY trade_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS adj_close,
+        dividends,
+        CASE WHEN currency = 'USD' THEN usd_thb ELSE 1.0 END AS fx_rate_to_thb
+    FROM joined
+)
+SELECT
+    trade_date,
+    ticker,
+    market,
+    currency,
+    shares,
+    avg_cost,
+    close_price,
+    adj_close,
+    dividends,
+    fx_rate_to_thb,
+    shares * close_price AS value_native,
+    shares * close_price * fx_rate_to_thb AS value_thb,
+    shares * adj_close * fx_rate_to_thb AS total_return_value_thb
+FROM filled
+WHERE close_price IS NOT NULL
+  AND fx_rate_to_thb IS NOT NULL;
+
+
+-- ============================================================================
+-- 2. v_daily_portfolio: Daily THB valuation, returns, drawdown & 30D volatility
+-- ============================================================================
+CREATE OR REPLACE VIEW v_daily_portfolio AS
+WITH full_coverage_dates AS (
+    -- Keep only dates where every holding has a valid price to avoid Day-1 jumps across holidays
+    SELECT trade_date
+    FROM v_aligned_prices
+    GROUP BY trade_date
+    HAVING COUNT(DISTINCT ticker) = (SELECT COUNT(*) FROM portfolio_holdings)
+),
+daily_agg AS (
+    SELECT
+        p.trade_date,
+        SUM(p.value_thb) AS portfolio_value_thb,
+        SUM(p.total_return_value_thb) AS total_return_value_thb,
+        SUM(CASE WHEN p.market = 'US' THEN p.value_thb ELSE 0 END) AS us_value_thb,
+        SUM(CASE WHEN p.market = 'TH' THEN p.value_thb ELSE 0 END) AS th_value_thb,
+        MAX(CASE WHEN p.currency = 'USD' THEN p.fx_rate_to_thb END) AS usd_thb
+    FROM v_aligned_prices p
+    INNER JOIN full_coverage_dates f ON p.trade_date = f.trade_date
+    GROUP BY p.trade_date
+),
+with_returns AS (
+    SELECT
+        *,
+        (total_return_value_thb / NULLIF(LAG(total_return_value_thb) OVER (ORDER BY trade_date), 0)) - 1.0 AS daily_return,
+        MAX(total_return_value_thb) OVER (
+            ORDER BY trade_date
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS running_peak_thb,
+        FIRST_VALUE(total_return_value_thb) OVER (ORDER BY trade_date) AS initial_tr_value_thb
+    FROM daily_agg
+)
+SELECT
+    trade_date,
+    ROUND(portfolio_value_thb, 2) AS portfolio_value_thb,
+    ROUND(total_return_value_thb, 2) AS total_return_value_thb,
+    ROUND(us_value_thb, 2) AS us_value_thb,
+    ROUND(th_value_thb, 2) AS th_value_thb,
+    ROUND(usd_thb, 4) AS usd_thb,
+    daily_return,
+    (total_return_value_thb / NULLIF(initial_tr_value_thb, 0)) - 1.0 AS cum_return,
+    (total_return_value_thb / NULLIF(running_peak_thb, 0)) - 1.0 AS drawdown,
+    CASE
+        WHEN COUNT(daily_return) OVER (
+            ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        ) >= 20
+        THEN STDDEV_SAMP(daily_return) OVER (
+            ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        ) * SQRT(252)
+        ELSE NULL
+    END AS rolling_vol_30d_ann
+FROM with_returns
+ORDER BY trade_date;
+
+
+-- ============================================================================
+-- 3. v_position_summary: Latest holdings snapshot & concentration weights
+-- ============================================================================
+CREATE OR REPLACE VIEW v_position_summary AS
+WITH latest_date AS (
+    SELECT MAX(trade_date) AS max_dt FROM v_daily_portfolio
+),
+latest_pos AS (
+    SELECT
+        p.trade_date,
+        p.ticker,
+        COALESCE(m.company_name, p.ticker) AS company_name,
+        COALESCE(m.sector, 'Other') AS sector,
+        COALESCE(m.asset_type, 'Stock') AS asset_type,
+        p.market,
+        p.currency,
+        p.shares,
+        p.avg_cost,
+        p.close_price AS latest_price,
+        p.fx_rate_to_thb,
+        p.shares * p.avg_cost AS cost_native,
+        p.value_native,
+        p.value_thb,
+        (p.close_price / NULLIF(p.avg_cost, 0)) - 1.0 AS unrealized_pnl_pct
+    FROM v_aligned_prices p
+    INNER JOIN latest_date l ON p.trade_date = l.max_dt
+    LEFT JOIN dim_assets m ON p.ticker = m.ticker
+)
+SELECT
+    *,
+    value_thb / NULLIF(SUM(value_thb) OVER (), 0) AS weight_pct,
+    SUM(value_thb) OVER (PARTITION BY sector) / NULLIF(SUM(value_thb) OVER (), 0) AS sector_weight_pct,
+    SUM(value_thb) OVER (PARTITION BY market) / NULLIF(SUM(value_thb) OVER (), 0) AS market_weight_pct
+FROM latest_pos
+ORDER BY value_thb DESC;
+
+
+-- ============================================================================
+-- 4. v_fx_decomposition_1y: 1-year return attribution (Asset Return vs. FX Impact)
+-- ============================================================================
+CREATE OR REPLACE VIEW v_fx_decomposition_1y AS
+WITH bounds AS (
+    SELECT
+        MAX(trade_date) AS end_dt,
+        CAST(MAX(trade_date) - INTERVAL 365 DAY AS DATE) AS target_start_dt
+    FROM v_daily_portfolio
+),
+start_prices AS (
+    SELECT
+        p.ticker,
+        p.market,
+        p.currency,
+        p.adj_close AS start_adj_close,
+        p.fx_rate_to_thb AS start_fx,
+        ROW_NUMBER() OVER (PARTITION BY p.ticker ORDER BY p.trade_date ASC) AS rn
+    FROM v_aligned_prices p
+    CROSS JOIN bounds b
+    WHERE p.trade_date >= b.target_start_dt
+),
+end_prices AS (
+    SELECT
+        p.ticker,
+        p.adj_close AS end_adj_close,
+        p.fx_rate_to_thb AS end_fx,
+        p.value_thb
+    FROM v_aligned_prices p
+    CROSS JOIN bounds b
+    WHERE p.trade_date = b.end_dt
+)
+SELECT
+    s.ticker,
+    s.market,
+    s.currency,
+    ROUND(e.value_thb, 2) AS current_value_thb,
+    ROUND(((e.end_adj_close / NULLIF(s.start_adj_close, 0)) - 1.0) * 100, 2) AS asset_return_1y_pct,
+    ROUND(((e.end_fx / NULLIF(s.start_fx, 0)) - 1.0) * 100, 2) AS fx_return_1y_pct,
+    ROUND((((e.end_adj_close * e.end_fx) / NULLIF(s.start_adj_close * s.start_fx, 0)) - 1.0) * 100, 2) AS total_thb_return_1y_pct,
+    ROUND((
+        (((e.end_adj_close * e.end_fx) / NULLIF(s.start_adj_close * s.start_fx, 0)) - 1.0)
+        - ((e.end_adj_close / NULLIF(s.start_adj_close, 0)) - 1.0)
+    ) * 100, 2) AS fx_impact_pct
+FROM start_prices s
+INNER JOIN end_prices e ON s.ticker = e.ticker
+WHERE s.rn = 1
+ORDER BY s.market DESC, total_thb_return_1y_pct DESC;
+
+
+-- ============================================================================
+-- 5. v_dividend_trap_screener: Dividend sustainability & yield-trap screening
+-- ============================================================================
+CREATE OR REPLACE VIEW v_dividend_trap_screener AS
+WITH bounds AS (
+    SELECT
+        MAX(trade_date) AS end_dt,
+        CAST(MAX(trade_date) - INTERVAL 365 DAY AS DATE) AS dt_1y_ago,
+        CAST(MAX(trade_date) - INTERVAL 730 DAY AS DATE) AS dt_2y_ago
+    FROM v_daily_portfolio
+),
+div_agg AS (
+    SELECT
+        p.ticker,
+        SUM(CASE WHEN p.trade_date > b.dt_1y_ago THEN p.dividends ELSE 0 END) AS div_ttm,
+        SUM(CASE WHEN p.trade_date <= b.dt_1y_ago AND p.trade_date > b.dt_2y_ago THEN p.dividends ELSE 0 END) AS div_prev_12m,
+        SUM(p.dividends) AS div_3y_total
+    FROM raw_prices p
+    CROSS JOIN bounds b
+    WHERE p.ticker <> 'THB=X'
+    GROUP BY p.ticker
+),
+price_1y AS (
+    SELECT
+        p.ticker,
+        p.close_price AS price_1y_ago,
+        p.adj_close AS adj_1y_ago,
+        ROW_NUMBER() OVER (PARTITION BY p.ticker ORDER BY p.trade_date ASC) AS rn
+    FROM v_aligned_prices p
+    CROSS JOIN bounds b
+    WHERE p.trade_date >= b.dt_1y_ago
+),
+base AS (
+    SELECT
+        s.ticker,
+        s.market,
+        s.sector,
+        s.currency,
+        s.shares,
+        s.avg_cost,
+        s.latest_price,
+        s.fx_rate_to_thb,
+        COALESCE(d.div_ttm, 0.0) AS div_ttm,
+        COALESCE(d.div_prev_12m, 0.0) AS div_prev_12m,
+        COALESCE(d.div_3y_total, 0.0) AS div_3y_total,
+        (COALESCE(d.div_ttm, 0.0) / NULLIF(s.latest_price, 0)) * 100.0 AS ttm_yield_pct,
+        (COALESCE(d.div_ttm, 0.0) / NULLIF(s.avg_cost, 0)) * 100.0 AS yield_on_cost_pct,
+        CASE
+            WHEN COALESCE(d.div_prev_12m, 0.0) > 0
+            THEN ((COALESCE(d.div_ttm, 0.0) - d.div_prev_12m) / d.div_prev_12m) * 100.0
+            ELSE NULL
+        END AS div_yoy_growth_pct,
+        ((s.latest_price / NULLIF(p1.price_1y_ago, 0)) - 1.0) * 100.0 AS price_return_1y_pct,
+        s.shares * COALESCE(d.div_ttm, 0.0) * s.fx_rate_to_thb AS est_annual_div_thb
+    FROM v_position_summary s
+    LEFT JOIN div_agg d ON s.ticker = d.ticker
+    LEFT JOIN price_1y p1 ON s.ticker = p1.ticker AND p1.rn = 1
+)
+SELECT
+    ticker,
+    market,
+    sector,
+    ROUND(ttm_yield_pct, 2) AS ttm_yield_pct,
+    ROUND(yield_on_cost_pct, 2) AS yield_on_cost_pct,
+    ROUND(div_yoy_growth_pct, 2) AS div_yoy_growth_pct,
+    ROUND(price_return_1y_pct, 2) AS price_return_1y_pct,
+    ROUND(est_annual_div_thb, 2) AS est_annual_div_thb,
+    CASE
+        WHEN ttm_yield_pct < 1.5 THEN 'Growth / Low Yield'
+        WHEN ttm_yield_pct >= 4.0 AND price_return_1y_pct < -10.0 AND COALESCE(div_yoy_growth_pct, 0) < 0
+            THEN 'High Risk: Dividend Trap'
+        WHEN ttm_yield_pct >= 4.0 AND (price_return_1y_pct < -5.0 OR COALESCE(div_yoy_growth_pct, 0) < -5.0)
+            THEN 'Watchlist: Yield / Cut Risk'
+        WHEN ttm_yield_pct >= 3.0 AND price_return_1y_pct >= -5.0
+            THEN 'Healthy Income'
+        ELSE 'Moderate Dividend'
+    END AS dividend_status
+FROM base
+ORDER BY ttm_yield_pct DESC;

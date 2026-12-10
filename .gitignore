@@ -4,4 +4,5 @@ data/*.duckdb
 data/*.duckdb.wal
 data/my_portfolio.csv
 data/my_portfolio_raw_backup.csv
+data/my_transactions.csv
 .DS_Store

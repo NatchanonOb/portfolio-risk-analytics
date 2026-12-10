@@ -1,12 +1,14 @@
 from pathlib import Path
 import duckdb
 import pandas as pd
+from build_portfolio import sync_portfolio_from_ledger
 from yahoo_client import fetch_history
 
-# Prefer local personal portfolio if present; otherwise fall back to anonymized sample data
-csv_path = "data/my_portfolio.csv" if Path("data/my_portfolio.csv").exists() else "data/portfolio.csv"
-print(f"Loaded portfolio from: {csv_path}")
-portfolio = pd.read_csv(csv_path)
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "portfolio.duckdb"
+
+# Resolve holdings from Baseline + Transaction Ledger before fetching market history
+portfolio, ledger_df, realized_df, source = sync_portfolio_from_ledger()
+print(f"Loaded portfolio from: {source}")
 tickers = portfolio["ticker"].dropna().unique().tolist()
 
 # Include USD/THB exchange rate for cross-market currency conversion
@@ -23,9 +25,53 @@ for symbol in all_symbols:
 
 prices_df = pd.concat(records, ignore_index=True)
 
-# Persist holdings and raw market history into DuckDB
-con = duckdb.connect("data/portfolio.duckdb")
+# Persist holdings, ledger history, realized P&L, and raw market prices into DuckDB
+con = duckdb.connect(str(DB_PATH))
 con.execute("CREATE OR REPLACE TABLE portfolio_holdings AS SELECT * FROM portfolio")
+
+con.execute("""
+    CREATE OR REPLACE TABLE transactions (
+        trade_date DATE,
+        ticker VARCHAR,
+        market VARCHAR,
+        currency VARCHAR,
+        action VARCHAR,
+        shares DOUBLE,
+        price DOUBLE,
+        fee DOUBLE
+    )
+""")
+if not ledger_df.empty:
+    con.execute("""
+        INSERT INTO transactions
+        SELECT
+            CAST(trade_date AS DATE), ticker, market, currency, action,
+            CAST(shares AS DOUBLE), CAST(price AS DOUBLE), CAST(fee AS DOUBLE)
+        FROM ledger_df
+    """)
+
+con.execute("""
+    CREATE OR REPLACE TABLE realized_pnl (
+        trade_date DATE,
+        ticker VARCHAR,
+        market VARCHAR,
+        currency VARCHAR,
+        shares_sold DOUBLE,
+        sell_price DOUBLE,
+        cost_basis DOUBLE,
+        realized_pnl DOUBLE
+    )
+""")
+if not realized_df.empty:
+    con.execute("""
+        INSERT INTO realized_pnl
+        SELECT
+            CAST(trade_date AS DATE), ticker, market, currency,
+            CAST(shares_sold AS DOUBLE), CAST(sell_price AS DOUBLE),
+            CAST(cost_basis AS DOUBLE), CAST(realized_pnl AS DOUBLE)
+        FROM realized_df
+    """)
+
 con.execute("CREATE OR REPLACE TABLE raw_prices AS SELECT * FROM prices_df")
 
 summary = con.execute("""
