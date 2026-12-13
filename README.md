@@ -7,7 +7,7 @@
 
 An end-to-end **multi-currency (THB/USD) portfolio risk, dividend quality, and quantitative rebalancing platform** built with **Python, DuckDB, SciPy, Plotly, and Streamlit**. Designed for investors managing cross-market equities across the **Stock Exchange of Thailand (SET)** and **US markets (NYSE/NASDAQ)**.
 
-> **Live Demo:** *(Add your Streamlit Community Cloud URL here after deployment)*  
+> **Live Demo:** [Open Interactive Dashboard on Streamlit Cloud](https://portfolio-risk-analytics-xrev9gcd5sz23bpypcskq7.streamlit.app/)
 > *Note: The hosted demo runs on the public sample ledger (`data/transactions.csv`) with automatic cloud bootstrapping. Personal portfolio files remain strictly local via `.gitignore`.*
 
 ---
@@ -71,6 +71,19 @@ Yahoo Finance v8 REST API (3Y OHLCV, Dividends, THB=X)
 | **3. FX Attribution (1Y)** | Grouped 1Y Asset Return vs. USD/THB FX Impact breakdown and 3-year `USD/THB` history |
 | **4. Dividend Quality & Audit** | Estimated TTM vs. sustainable regular dividends, stacked yield breakdown, anomaly audit table, and dividend trap screener |
 | **5. Quant Advisor** | Constrained Max Sharpe + Risk Parity target weights, post-blend sector cap verification, and actionable rebalancing plan with RSI-14 timing |
+
+---
+
+## Screenshots
+
+### 1. Portfolio Overview & Drawdown
+![Portfolio Overview](assets/overview.png)
+
+### 2. Seasonality-Aware Dividend Audit (H1/H2)
+![Dividend Audit](assets/dividend_audit.png)
+
+### 3. Constrained Quant Advisor & Sector Cap Verification
+![Quant Advisor](assets/quant_advisor.png)
 
 ---
 
