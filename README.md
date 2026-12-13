@@ -93,6 +93,10 @@ Yahoo Finance v8 REST API (3Y OHLCV, Dividends, THB=X)
 portfolio-risk-analytics/
 ├── app/
 │   └── dashboard.py            # 5-tab Streamlit + Plotly dashboard with auto-bootstrap
+├── assets/
+│   ├── dividend_audit.png      # Seasonality-aware H1/H2 dividend audit screenshot
+│   ├── overview.png            # Portfolio overview & drawdown screenshot
+│   └── quant_advisor.png       # Constrained quant advisor & sector cap screenshot
 ├── data/
 │   ├── asset_metadata.csv      # Sector & asset-type dimension table
 │   ├── portfolio.csv           # Public sample holdings fallback
