@@ -159,10 +159,9 @@ def fmt_money(val: float, currency: str, privacy: bool, decimals: int | None = N
     if privacy:
         return f"•••••• {currency}"
     dec = (2 if currency == "USD" else 0) if decimals is None else decimals
-    sign = "+" if signed else ""
-    if currency == "USD":
-        return f"${val:{sign},.{dec}f}"
-    return f"{val:{sign},.{dec}f} THB"
+    prefix = "+" if (signed and val > 0) else ("-" if val < 0 else "")
+    sym = "$" if currency == "USD" else "฿"
+    return f"{prefix}{sym}{abs(val):,.{dec}f}"
 
 
 def compute_kpis(daily: pd.DataFrame, currency: str, rf_rate: float) -> dict[str, float | str]:
@@ -397,7 +396,7 @@ def main() -> None:
     )
 
     # Top KPI strip
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1, c2, c3, c4, c5, c6 = st.columns([1.3, 1, 1, 1, 1, 1])
     c1.metric("Portfolio Value", fmt_money(kpis["total_val"], currency, privacy_mode))
     c2.metric(f"3Y Total Return ({currency})", f"{kpis['total_return'] * 100:+.2f}%")
     c3.metric("Annualized CAGR", f"{kpis['cagr'] * 100:+.2f}%")
